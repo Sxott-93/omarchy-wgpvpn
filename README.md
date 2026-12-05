@@ -4,7 +4,7 @@ An Omarchy shell plugin: discovers WireGuard and AmneziaWG client configs,
 toggles each VPN up/down from the bar, and manages per-VPN extra routes
 (including LAN bypass routes).
 
-![The panel with an active VPN: full-tunnel badge, tunnel address, live traffic, and the route manager](preview.png)
+![The panel with an active VPN: root-hooks and full-tunnel-plus-bypass badges, tunnel address and traffic, the route manager with a bypass route, and the post-toggle status listing the root hook commands that ran](preview.png)
 
 ## Install
 
@@ -31,7 +31,14 @@ its toggle is disabled.
 - **Click the key icon** in the bar to open the panel. The icon is tinted
   while any configured VPN is up.
 - **Toggle a VPN** with the switch on its row. The row shows the tunnel
-  address while up.
+  address while up, plus a badge for where generic traffic goes:
+  *full tunnel*, *LAN bypass*, or *full tunnel + N bypass(es)* when
+  the profile carries bypass routes.
+- **Root hooks** — a config with `PreUp`, `PostUp`, `PreDown` or `PostDown`
+  lines opens a confirmation dialog listing every command that will run as
+  root before the toggle. A remember box skips later dialogs for that
+  profile; any config edit brings the dialog back. Details under *What the
+  privileged helper checks*.
 - **Manage routes** — click the ▸ (or the row). Add a CIDR like
   `192.168.1.0/24`; with *bypass LAN* on, that CIDR is routed around the
   tunnel via your regular network interface (off = through the tunnel).
@@ -41,7 +48,8 @@ its toggle is disabled.
   `/etc/amnezia/`, `/etc/wireguard/`. Found configs can be added to the list.
 - **Refresh status immediately** — middle-click the bar icon (otherwise it
   refreshes every 30 s).
-- **Escape** or a click outside closes the panel.
+- **Escape** or a click outside closes the panel; with a dialog open, the
+  first Escape cancels the dialog instead.
 
 ## Uninstall
 
@@ -75,6 +83,15 @@ trusting the desktop session:
   not restricted, so an install outside your package manager still works.
   A binary you own, or one anyone else could rewrite, is refused. Root would
   otherwise run code that the password prompt did not describe.
+  The binary is opened once and the checks run on that open file descriptor;
+  the child is executed through the descriptor, so the file that runs is the
+  file that was checked, even if the pathname is swapped in between.
+- **The config content.** The panel passes a sha256 of the config it listed
+  and you approved. The helper re-hashes the config before it changes
+  anything and refuses if the bytes changed, so root never runs different
+  commands than the ones the dialog showed. On that refusal the panel also
+  drops the remembered approval, so the next toggle shows the commands
+  again even when the change was only a comment.
 - **Config hook commands.** `wg-quick` and `awg-quick` run the `PreUp`,
   `PostUp`, `PreDown` and `PostDown` lines of a config as root. The plugin
   keeps working with those configs and asks first. Toggling a VPN whose
@@ -85,8 +102,15 @@ trusting the desktop session:
   button cancels, and Cancel is the resting choice so a stray Enter does
   not run anything. A VPN with hooks also shows a **root hooks** badge in
   the panel, and hovering it reads the commands out. After a toggle the
-  status line records the hook commands that ran. Treat a config you did
-  not write as untrusted.
+  status line records the hook commands that ran, one per line. The
+  dialog also offers a remember box: approving stores the exact command
+  list for this profile and skips the dialog on later toggles. Any edit
+  to the config's hooks makes the stored list differ and brings the
+  dialog back. The gate also notes when the config differs from the bytes
+  of the last successful run, so a change made while the panel was closed
+  is disclosed the next time the dialog opens. Confirming without the
+  remember box drops a stored approval. Treat a config you did not write
+  as untrusted.
 - **The VPN name** must be a usable interface name. This also keeps the
   route records under `/run/omarchy-wgpvpn/` inside that directory.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Root helper for the omarchy wg-VPN plugin. Invoked via pkexec.
 
-  vpnhelper <up|down> <vpns.json> <name> <quick-path>
+  vpnhelper <up|down> <vpns.json> <name> <quick-path> [config-hash]
 
 Brings the named VPN up or down and applies or removes the extra routes
 recorded for it. The helper runs as root, so it re-checks what the desktop
@@ -11,7 +11,14 @@ session hands it instead of trusting it:
     executable regular file. A file the session user could rewrite is
     refused, because root would then run code the toggle did not authorize.
     Its location is not restricted, so an out-of-packaging install still
-    works when it is root-owned.
+    works when it is root-owned. The binary is opened once and the checks
+    run on that open file descriptor; the child is exec'd through
+    /proc/self/fd/<fd>, so the checks bind to the exact file that runs and a
+    pathname swapped in after the check cannot change what root executes.
+  * The panel passes a sha256 of the config content it listed and the user
+    approved. The helper re-hashes the config before it mutates anything and
+    refuses if the bytes changed, so root never runs different commands than
+    the ones the user saw.
   * Hook commands in the config (PreUp, PostUp, PreDown, PostDown) are
     reported on stdout, so the panel records which root commands ran.
   * The VPN name must be usable as an interface name and as a file name
@@ -21,8 +28,11 @@ Routes the plugin applied are written to /run/omarchy-wgpvpn/<name>.routes
 so `down` removes exactly what `up` added, including after a reboot where no
 routes survive anyway.
 
-Exit status 0 on success; a human-readable message on stderr otherwise.
+Exit status 0 on success; 10 when the config changed since the panel
+listed it (the panel then drops the remembered approval); a human-readable
+message on stderr otherwise.
 """
+import hashlib
 import json
 import os
 import re
@@ -41,9 +51,10 @@ NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,15}$")
 IP = "/usr/bin/ip"
 
 
-def sh(args, check=True):
+def sh(args, check=True, pass_fds=()):
     try:
-        proc = subprocess.run(args, capture_output=True, text=True)
+        proc = subprocess.run(args, capture_output=True, text=True,
+                              pass_fds=pass_fds)
     except OSError as exc:
         if check:
             sys.exit(f"cannot run {args[0]}: {exc}")
@@ -156,25 +167,36 @@ def check_quick(raw):
     Ownership and write bits are the security property: root must not run a
     file the session user could replace. The directory is free, so an install
     outside the packages works when it is root-owned.
+
+    Returns (fd, exec_path): the binary is opened once, the checks run on
+    that open file descriptor, and the child is exec'd through
+    /proc/self/fd/<fd>. Checking a pathname and then exec'ing the pathname
+    would leave a window in which the file could be swapped; binding to the
+    descriptor closes it.
     """
     quick = str(raw)
     if not quick.startswith("/") or os.path.basename(quick) not in QUICK_BASENAMES:
         sys.exit(f"refusing unrecognized quick binary: {quick}")
     try:
-        info = os.stat(quick)
+        fd = os.open(quick, os.O_RDONLY | os.O_CLOEXEC)
     except OSError as exc:
         sys.exit(f"cannot check {quick}: {exc}")
+    info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
         sys.exit(f"refusing non-regular quick binary: {quick}")
     if info.st_uid != 0:
+        os.close(fd)
         sys.exit(
             f"refusing {quick}: it is not owned by root. Move the binary to a "
             "root-owned location so root does not run session-writable code.")
     if info.st_mode & 0o022:
+        os.close(fd)
         sys.exit(f"refusing {quick}: it is writable by group or others.")
     if not info.st_mode & 0o111:
+        os.close(fd)
         sys.exit(f"refusing {quick}: it is not executable.")
-    return quick
+    return fd, f"/proc/self/fd/{fd}"
 
 
 def hook_lines(cfg):
@@ -194,20 +216,46 @@ def hook_lines(cfg):
     return hooks
 
 
+def config_hash(cfg):
+    """sha256 of the config's current bytes."""
+    try:
+        return hashlib.sha256(Path(cfg).read_bytes()).hexdigest()
+    except OSError as exc:
+        sys.exit(f"cannot read {cfg}: {exc}")
+
+
+def verify_config(cfg, expected):
+    """Refuse if the config changed between the panel listing it and now.
+
+    The panel listed, and with remember the user approved, the config as it
+    was on disk. The privileged command must run those exact bytes, so the
+    helper re-hashes and compares before it mutates anything.
+    """
+    if not expected:
+        return
+    if config_hash(cfg) != expected:
+        print(
+            "refusing: the config changed since the panel listed it. "
+            "Reopen the panel to see the current commands, then toggle again.",
+            file=sys.stderr)
+        sys.exit(10)
+
+
 def with_hooks(summary, cfg):
-    """Append the config's root hook commands to a result line."""
+    """Append the config's root hook commands, one line per command."""
     hooks = hook_lines(cfg)
     if not hooks:
         return summary
-    return summary + "; config hooks ran as root: " + "; ".join(hooks)
+    return summary + "\nconfig hooks ran as root:\n" + "\n".join(hooks)
 
 
-def do_up(quick, vpns_path, name):
+def do_up(quick, vpns_path, name, expected_hash, quick_fd):
     data = load_vpns(vpns_path)
     vpn = vpn_entry(data, name)
     cfg = str(vpn.get("path", ""))
     if not cfg or not Path(cfg).is_file():
         sys.exit(f"config file missing for {name}: {cfg}")
+    verify_config(cfg, expected_hash)
 
     has_bypass = any(r.get("bypass") for r in vpn.get("routes", []) or [])
     bypass_dev = ""
@@ -220,7 +268,7 @@ def do_up(quick, vpns_path, name):
         bypass_dev = devices[0]
 
     if link_state(name) != "up":
-        sh([quick, "up", cfg])
+        sh([quick, "up", cfg], pass_fds=(quick_fd,))
 
     applied = applied_routes(vpn, bypass_dev)
     for cidr, dev in applied:
@@ -230,12 +278,13 @@ def do_up(quick, vpns_path, name):
     print(with_hooks(f"{name} is up{extra}", cfg))
 
 
-def do_down(quick, vpns_path, name):
+def do_down(quick, vpns_path, name, expected_hash, quick_fd):
     data = load_vpns(vpns_path)
     vpn = vpn_entry(data, name)
     cfg = str(vpn.get("path", ""))
     if not cfg or not Path(cfg).is_file():
         sys.exit(f"config file missing for {name}: {cfg}")
+    verify_config(cfg, expected_hash)
 
     applied = read_record(name)
     if not applied:
@@ -251,7 +300,7 @@ def do_down(quick, vpns_path, name):
     except OSError:
         pass
 
-    proc = sh([quick, "down", cfg], check=False)
+    proc = sh([quick, "down", cfg], check=False, pass_fds=(quick_fd,))
     if proc is not None and proc.returncode != 0 and link_state(name) == "up":
         detail = (proc.stderr or proc.stdout).strip()
         sys.exit(detail if detail else "quick down failed")
@@ -260,15 +309,17 @@ def do_down(quick, vpns_path, name):
 
 
 def main():
-    if len(sys.argv) != 5:
-        sys.exit("usage: vpnhelper <up|down> <vpns.json> <name> <quick-path>")
+    if len(sys.argv) not in (5, 6):
+        sys.exit("usage: vpnhelper <up|down> <vpns.json> <name> "
+                 "<quick-path> [config-hash]")
     cmd, vpns_path, name, quick = sys.argv[1:5]
+    expected_hash = sys.argv[5] if len(sys.argv) == 6 else ""
     name = check_name(name)
-    quick = check_quick(quick)
+    quick_fd, quick = check_quick(quick)
     if cmd == "up":
-        do_up(quick, vpns_path, name)
+        do_up(quick, vpns_path, name, expected_hash, quick_fd)
     elif cmd == "down":
-        do_down(quick, vpns_path, name)
+        do_down(quick, vpns_path, name, expected_hash, quick_fd)
     else:
         sys.exit(f"unknown command: {cmd}")
 

@@ -15,6 +15,7 @@ State lives in $XDG_DATA_HOME/omarchy-wgpvpn/vpns.json, deliberately outside
 the plugin directory: a write inside ~/.config/omarchy/plugins/ makes the
 shell hot-reload the plugin, which would tear down an open panel.
 """
+import hashlib
 import ipaddress
 import json
 import os
@@ -138,6 +139,18 @@ def config_hooks(path):
     return hooks
 
 
+def config_hash(path):
+    """sha256 of the config bytes, so the privileged helper can prove the
+    file did not change between the panel listing it and the toggle."""
+    if not path:
+        return ""
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return ""
+
+
 def with_tools(data):
     """Add live tool paths and config hooks for display, never persisted."""
     out = dict(data)
@@ -145,6 +158,7 @@ def with_tools(data):
     for vpn in data["vpns"]:
         entry = dict(vpn)
         entry["hooks"] = config_hooks(vpn.get("path", ""))
+        entry["configHash"] = config_hash(vpn.get("path", ""))
         vpns.append(entry)
     out["vpns"] = vpns
     out["tools"] = detect_tools()
@@ -258,6 +272,43 @@ def main():
         if len(after) == len(before):
             fail(f"no route {cidr} on {name}")
         vpn["routes"] = after
+        save(data)
+        emit(with_tools(data))
+        return
+
+    if cmd == "approve-hooks" and len(args) == 2:
+        name = args[1]
+        vpn = vpn_by_name(data, name)
+        if vpn is None:
+            fail(f"no VPN named {name}")
+        vpn["hookApproval"] = config_hooks(vpn.get("path", ""))
+        vpn["hookApprovalHash"] = config_hash(vpn.get("path", ""))
+        save(data)
+        emit(with_tools(data))
+        return
+
+    if cmd == "record-run" and len(args) == 3:
+        name = args[1]
+        digest = args[2]
+        vpn = vpn_by_name(data, name)
+        if vpn is None:
+            fail(f"no VPN named {name}")
+        # The config bytes the last successful toggle ran. The gate compares
+        # against this to disclose a change made while the panel was closed.
+        vpn["lastRunHash"] = digest
+        save(data)
+        emit(with_tools(data))
+        return
+
+    if cmd == "clear-approval" and len(args) == 2:
+        name = args[1]
+        vpn = vpn_by_name(data, name)
+        if vpn is None:
+            fail(f"no VPN named {name}")
+        # The helper refused because the config changed after the approval
+        # was given, so the approval no longer describes the file on disk.
+        vpn.pop("hookApproval", None)
+        vpn.pop("hookApprovalHash", None)
         save(data)
         emit(with_tools(data))
         return

@@ -41,6 +41,9 @@ Panel {
   property string busyName: ""
   property bool busyOn: false
   property string statusLine: ""
+  // Hook commands that ran with the last toggle, one line each, shown under
+  // the summary so the record stays readable.
+  property var statusHooks: []
   property bool statusIsError: false
   property int expanded: -1
   property bool routeBypass: false
@@ -50,9 +53,9 @@ Panel {
   // explicit yes, and the direction that toggle would take it.
   property int hookGateIndex: -1
   property bool hookGateOn: false
+  property string hookGateNote: ""
   readonly property var hookGateVpn:
     root.hookGateIndex >= 0 && Array.isArray(root.vpns) ? root.vpns[root.hookGateIndex] : null
-  readonly property string hookGateText: Model.hookList(root.hookGateVpn)
   property var _pendingRouteField: null
   // True while a route CIDR field has keyboard focus: the PanelKeyCatcher is
   // blocked so typing (and Enter = add route) reaches the field.
@@ -111,6 +114,10 @@ Panel {
     if (netProc.running) { netProc.expectedStop = true; netProc.running = false }
     root.statusLine = ""
     root.statusIsError = false
+    // A toggle killed by this close must not leave the single-flight guard
+    // set, or every toggle is refused after the next open.
+    root.busyName = ""
+    root.busyOn = false
   }
 
   // ------------------------------------------------------------ store ops
@@ -193,9 +200,12 @@ Panel {
     // says "run a program as another user": it never lists the commands the
     // config asks *-quick to run as root, so this dialog is where they are
     // shown. Configs without hooks go straight through.
-    if (Model.hookCount(vpn) > 0) {
+    if (Model.hookCount(vpn) > 0 && !Model.hooksApproved(vpn)) {
       root.hookGateIndex = index
       root.hookGateOn = wantOn
+      root.hookGateNote = Model.configChangedSinceRun(vpn)
+        ? "The config has changed since your last run; confirm the commands below."
+        : ""
       return
     }
     root.runVpn(vpn, wantOn, quick)
@@ -207,21 +217,37 @@ Panel {
     root.busyName = vpn.name
     root.busyOn = wantOn
     root.statusLine = ""
+    root.statusHooks = []
     root.statusIsError = false
     vpnProc.expectedStop = false
     vpnProc.name = vpn.name
     vpnProc.wantOn = wantOn
+    vpnProc.ranHash = vpn.configHash || ""
     vpnProc.command = ["pkexec", root.storeDir + "/vpnhelper",
-                       wantOn ? "up" : "down", root.vpnsJson, vpn.name, quick]
+                       wantOn ? "up" : "down", root.vpnsJson, vpn.name, quick,
+                       vpn.configHash || ""]
     vpnProc.running = true
   }
 
   function confirmHookGate() {
+    // The gate is modal today, so this cannot fire; the guard keeps a future
+    // non-modal gate from starting a second run over a live one.
+    if (root.busyName !== "") return
     var index = root.hookGateIndex
     var wantOn = root.hookGateOn
+    var remember = hookDialog.remember
     root.hookGateIndex = -1
     var vpn = Array.isArray(root.vpns) ? root.vpns[index] : null
     if (!vpn) return
+    // The approval stores the exact command list this gate showed, so editing
+    // the config's hooks later brings the gate back. Declining to remember
+    // drops a stored approval: the user has now seen these commands and chose
+    // not to keep trusting them, so a stale one must not linger and repeat
+    // the "config changed" note on every later toggle.
+    if (remember)
+      root.runStore(["approve-hooks", vpn.name], "approve-hooks")
+    else if (Model.staleApproval(vpn))
+      root.runStore(["clear-approval", vpn.name], "clear-approval")
     root.runVpn(vpn, wantOn, Model.quickFor(vpn, root.tools))
   }
 
@@ -335,23 +361,41 @@ Panel {
     property bool expectedStop: false
     property string name: ""
     property bool wantOn: false
+    // The config hash this toggle passed to the helper; recorded as the
+    // baseline for the "config changed" note after a successful run.
+    property string ranHash: ""
     stdout: StdioCollector { id: vpnOut; waitForEnd: true }
     stderr: StdioCollector { id: vpnErr; waitForEnd: true }
     onExited: function(code) {
       if (vpnProc.expectedStop) { vpnProc.expectedStop = false; return }
       root.busyName = ""
       if (code === 0) {
-        var out = String(vpnOut.text || "").trim()
+        var lines = String(vpnOut.text || "").trim().split("\n")
         root.statusIsError = false
-        root.statusLine = out !== ""
-          ? out
+        root.statusLine = lines[0] !== ""
+          ? lines[0]
           : (vpnProc.wantOn ? vpnProc.name + " is up" : vpnProc.name + " is down")
+        root.statusHooks = lines.slice(1)
+        // Baseline for the gate note. Skipped while the store is busy so the
+        // two ops never race for vpns.json; a skipped baseline only means one
+        // extra note opportunity, never a missing refusal.
+        if (vpnProc.ranHash !== "" && !storeProc.running)
+          root.runStore(["record-run", vpnProc.name, vpnProc.ranHash],
+                        "record-run")
       } else {
         var detail = Model.shortError(vpnErr.text || vpnOut.text)
         root.statusIsError = true
         root.statusLine = detail !== ""
           ? detail
           : "operation failed (auth canceled?)"
+        if (code === 10) {
+          // The config changed after this list was built: drop the remembered
+          // approval so the next toggle shows the current commands again.
+          root.runStore(["clear-approval", vpnProc.name], "clear-approval")
+        } else {
+          // Refresh so the next toggle sees the current commands and hash.
+          root.refreshStore(["list"], "list")
+        }
       }
       root.pollLinks()
     }
@@ -593,6 +637,14 @@ Panel {
               // Holds the machine's default route (full tunnel) vs LAN-out (bypass).
               readonly property bool fullTunnel: up && vpn && root.tunnelDev === vpn.name
               readonly property var showRouteBadge: up && root.tunnelDev !== ""
+              // Bypass routes the profile carries, counted for the badge.
+              readonly property int bypassCount: {
+                var n = 0
+                if (vpn && Array.isArray(vpn.routes))
+                  for (var i = 0; i < vpn.routes.length; i++)
+                    if (vpn.routes[i] && vpn.routes[i].bypass) n++
+                return n
+              }
               // "↓ 1.4 MB/s ↑ 210 KB/s" from the 2 s traffic sampling.
               readonly property string rateLine: {
                 var r = vpn && root.netRates ? root.netRates[vpn.name] : null
@@ -600,6 +652,9 @@ Panel {
                 return "↓ " + Model.formatRate(r.down) + "   ↑ " + Model.formatRate(r.up)
               }
               readonly property bool busy: vpn ? root.busyName === vpn.name : false
+              // Optimistic switch state while this row is toggling.
+              readonly property bool busyOn: root.busyName === vpn.name
+                ? root.busyOn : false
               readonly property bool expanded: root.expanded === index
 
               width: parent.width
@@ -712,7 +767,12 @@ Panel {
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
                         anchors.leftMargin: Style.space(6)
-                        text: vpnBlock.fullTunnel ? "full tunnel" : "LAN bypass"
+                        text: vpnBlock.fullTunnel
+                          ? (vpnBlock.bypassCount > 0
+                            ? "full tunnel + " + vpnBlock.bypassCount
+                              + (vpnBlock.bypassCount === 1 ? " bypass" : " bypasses")
+                            : "full tunnel")
+                          : "LAN bypass"
                         font.pixelSize: Style.font.caption
                         color: vpnBlock.fullTunnel ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.7)
                       }
@@ -1011,15 +1071,88 @@ Panel {
             }
           }
 
-          // ---- status line
-          Text {
-            id: statusText
-            visible: root.statusLine !== ""
-            text: root.statusLine
-            font.pixelSize: Style.font.caption
-            color: root.statusIsError ? Commons.Color.urgent : Commons.Color.accent
-            wrapMode: Text.WordWrap
+          // ---- status line, with the hook commands that ran as boxed
+          // rows in the same design as the gate dialog, so wrapped
+          // continuation lines stay inside their row.
+          Column {
+            id: statusCol
             width: parent.width
+            spacing: Style.space(6)
+            visible: root.statusLine !== ""
+
+            Text {
+              id: statusText
+              width: parent.width
+              text: root.statusLine
+              font.pixelSize: Style.font.caption
+              color: root.statusIsError ? Commons.Color.urgent : Commons.Color.accent
+              wrapMode: Text.WordWrap
+            }
+
+            Repeater {
+              model: root.statusHooks
+
+              Item {
+                required property string modelData
+
+                // Lines without " = " are the helper's header line; the
+                // rest are commands and get the dialog's boxed row.
+                readonly property bool isCommand: modelData.indexOf(" = ") >= 0
+                readonly property int eq: modelData.indexOf(" = ")
+                readonly property string key: isCommand ? modelData.slice(0, eq) : ""
+                readonly property string value: isCommand ? modelData.slice(eq + 3) : ""
+
+                width: statusCol.width
+                height: isCommand ? hookBox.height : hookHead.implicitHeight
+
+                Text {
+                  id: hookHead
+                  visible: !parent.isCommand
+                  width: parent.width
+                  leftPadding: Style.space(2)
+                  text: parent.modelData
+                  font.pixelSize: Style.font.caption
+                  color: Util.alpha(Commons.Color.foreground, 0.6)
+                  wrapMode: Text.WordWrap
+                }
+
+                Rectangle {
+                  id: hookBox
+                  visible: parent.isCommand
+                  width: parent.width
+                  height: hookValue.implicitHeight + Style.space(14)
+                  radius: Style.space(3)
+                  color: Util.alpha(Commons.Color.foreground, 0.06)
+
+                  Text {
+                    id: hookKey
+                    anchors.left: parent.left
+                    anchors.leftMargin: Style.space(8)
+                    anchors.top: parent.top
+                    anchors.topMargin: Style.space(7)
+                    text: parent.parent.key + " "
+                    color: Commons.Color.accent
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                  }
+
+                  Text {
+                    id: hookValue
+                    anchors.left: hookKey.right
+                    anchors.right: parent.right
+                    anchors.rightMargin: Style.space(8)
+                    anchors.top: parent.top
+                    anchors.topMargin: Style.space(7)
+                    textFormat: Text.PlainText
+                    text: parent.parent.value
+                    wrapMode: Text.WordWrap
+                    color: Commons.Color.foreground
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -1044,15 +1177,22 @@ Panel {
         id: hookDialog
         anchors.fill: parent
         z: 10
-        message: (root.hookGateVpn ? root.hookGateVpn.name : "")
+        heading: (root.hookGateVpn ? root.hookGateVpn.name : "")
           + (root.hookGateOn ? " up" : " down")
-          + " runs these commands as root:\n\n" + root.hookGateText
+          + " runs these commands as root:"
+        commands: root.hookGateVpn && Array.isArray(root.hookGateVpn.hooks)
+          ? root.hookGateVpn.hooks : []
         confirmText: "Run as root"
+        note: root.hookGateNote
         opened: root.hookGateIndex >= 0
         // Cancel is the resting choice, unlike the remove dialog. A stray
-        // Enter must not be the thing that runs code as root, and the
-        // property keeps whatever it had last time, so reset on every open.
-        onOpenedChanged: if (opened) hookDialog.selectedIndex = 0
+        // Enter must not be the thing that runs code as root, and both the
+        // selection and the remember box keep whatever they had last time,
+        // so reset on every open.
+        onOpenedChanged: if (opened) {
+          hookDialog.selectedIndex = 0
+          hookDialog.remember = false
+        }
         onConfirmed: root.confirmHookGate()
         onCanceled: root.cancelHookGate()
       }

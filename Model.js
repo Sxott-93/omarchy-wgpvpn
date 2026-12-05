@@ -101,6 +101,30 @@ function quickFor(vpn, tools) {
 
 // Root commands the config asks *-quick to run, as reported by vpnstore on
 // every read. Empty for a config without hooks, which is the common case.
+// True when the user approved exactly this command list. Approval lives in
+// vpns.json next to the profile; any edit to the config's hooks makes the
+// stored list differ and the gate comes back.
+function hooksApproved(vpn) {
+  if (!vpn || !Array.isArray(vpn.hooks) || vpn.hooks.length === 0) return false
+  // An approval is valid only while the config bytes it was given for are
+  // still on disk. Any edit, even a comment, re-gates the next toggle.
+  return Array.isArray(vpn.hookApproval)
+    && JSON.stringify(vpn.hookApproval) === JSON.stringify(vpn.hooks)
+    && (vpn.hookApprovalHash || "") === (vpn.configHash || "")
+}
+
+function staleApproval(vpn) {
+  return !!(vpn && Array.isArray(vpn.hookApproval) && !hooksApproved(vpn))
+}
+
+// True when the config on disk differs from the bytes the last successful
+// toggle ran, so the gate can disclose a change made while the panel was
+// closed even when no approval is stored.
+function configChangedSinceRun(vpn) {
+  return !!(vpn && vpn.lastRunHash && vpn.configHash
+    && vpn.lastRunHash !== vpn.configHash)
+}
+
 function hookList(vpn) {
   if (!vpn || !Array.isArray(vpn.hooks)) return ""
   return vpn.hooks.join("\n")
