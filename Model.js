@@ -99,6 +99,17 @@ function quickFor(vpn, tools) {
   return awg !== "" ? awg : wg
 }
 
+// Root commands the config asks *-quick to run, as reported by vpnstore on
+// every read. Empty for a config without hooks, which is the common case.
+function hookList(vpn) {
+  if (!vpn || !Array.isArray(vpn.hooks)) return ""
+  return vpn.hooks.join("\n")
+}
+
+function hookCount(vpn) {
+  return vpn && Array.isArray(vpn.hooks) ? vpn.hooks.length : 0
+}
+
 function vpnAddr(status, name) {
   var entry = status ? status[name] : null
   return entry ? String(entry.addr || "") : ""

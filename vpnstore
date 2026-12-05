@@ -25,6 +25,9 @@ from pathlib import Path
 
 NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,15}$")
 
+# *-quick directives that run a command as root.
+HOOK_KEYS = {"preup", "postup", "predown", "postdown"}
+
 AWG_PARAMS = {
     "jc", "jmin", "jmax",
     "s1", "s2", "s3", "s4",
@@ -111,8 +114,39 @@ def detect_tools():
     }
 
 
+def config_hooks(path):
+    """Hook directives in a config, as "Key = value" strings.
+
+    *-quick runs these as root when the VPN comes up or down. The panel shows
+    them so a toggle discloses the root commands it authorizes. Display only:
+    never written back to vpns.json.
+    """
+    if not path:
+        return []
+    try:
+        text = Path(path).read_text(errors="replace")
+    except OSError:
+        return []
+    hooks = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        if key.strip().lower() in HOOK_KEYS:
+            hooks.append(f"{key.strip()} = {value.strip()}")
+    return hooks
+
+
 def with_tools(data):
+    """Add live tool paths and config hooks for display, never persisted."""
     out = dict(data)
+    vpns = []
+    for vpn in data["vpns"]:
+        entry = dict(vpn)
+        entry["hooks"] = config_hooks(vpn.get("path", ""))
+        vpns.append(entry)
+    out["vpns"] = vpns
     out["tools"] = detect_tools()
     return out
 

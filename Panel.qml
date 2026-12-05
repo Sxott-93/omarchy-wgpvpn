@@ -46,6 +46,13 @@ Panel {
   property bool routeBypass: false
   property int removeTarget: -1
   property bool removePending: false
+  // Hook gate: index of the VPN whose root hook commands are awaiting an
+  // explicit yes, and the direction that toggle would take it.
+  property int hookGateIndex: -1
+  property bool hookGateOn: false
+  readonly property var hookGateVpn:
+    root.hookGateIndex >= 0 && Array.isArray(root.vpns) ? root.vpns[root.hookGateIndex] : null
+  readonly property string hookGateText: Model.hookList(root.hookGateVpn)
   property var _pendingRouteField: null
   // True while a route CIDR field has keyboard focus: the PanelKeyCatcher is
   // blocked so typing (and Enter = add route) reaches the field.
@@ -182,6 +189,21 @@ Panel {
       return
     }
     var wantOn = !Model.isVpnUp(root.linkStatus, vpn.name)
+    // A config with hooks gets an explicit yes first. The pkexec prompt only
+    // says "run a program as another user": it never lists the commands the
+    // config asks *-quick to run as root, so this dialog is where they are
+    // shown. Configs without hooks go straight through.
+    if (Model.hookCount(vpn) > 0) {
+      root.hookGateIndex = index
+      root.hookGateOn = wantOn
+      return
+    }
+    root.runVpn(vpn, wantOn, quick)
+  }
+
+  // The one path that reaches pkexec. Called directly for hook-free configs
+  // and from the hook dialog's confirm.
+  function runVpn(vpn, wantOn, quick) {
     root.busyName = vpn.name
     root.busyOn = wantOn
     root.statusLine = ""
@@ -192,6 +214,19 @@ Panel {
     vpnProc.command = ["pkexec", root.storeDir + "/vpnhelper",
                        wantOn ? "up" : "down", root.vpnsJson, vpn.name, quick]
     vpnProc.running = true
+  }
+
+  function confirmHookGate() {
+    var index = root.hookGateIndex
+    var wantOn = root.hookGateOn
+    root.hookGateIndex = -1
+    var vpn = Array.isArray(root.vpns) ? root.vpns[index] : null
+    if (!vpn) return
+    root.runVpn(vpn, wantOn, Model.quickFor(vpn, root.tools))
+  }
+
+  function cancelHookGate() {
+    root.hookGateIndex = -1
   }
 
   // ------------------------------------------------------------ links
@@ -455,15 +490,20 @@ Panel {
       id: keyCatcher
       anchors.fill: parent
       blocked: root._fieldEditing
-      // While the remove dialog is open the dialog owns the keys: Escape
-      // cancels it, arrows/Tab move between its buttons, Enter activates.
+      // While a dialog is open it owns the keys: Escape cancels it,
+      // arrows/Tab move between its buttons, Enter activates.
       onCloseRequested: {
         if (root.removePending) { root.removePending = false; return }
+        if (root.hookGateIndex >= 0) { root.cancelHookGate(); return }
         root.close()
       }
       onTabRequested: function(direction) {
         if (root.removePending) {
           removeDialog.selectedIndex = removeDialog.selectedIndex === 0 ? 1 : 0
+          return
+        }
+        if (root.hookGateIndex >= 0) {
+          hookDialog.selectedIndex = hookDialog.selectedIndex === 0 ? 1 : 0
           return
         }
         root.switchPanel(direction)
@@ -472,12 +512,22 @@ Panel {
         if (root.removePending) {
           if (removeDialog.selectedIndex === 1) root.confirmRemove()
           else root.removePending = false
+          return
+        }
+        if (root.hookGateIndex >= 0) {
+          if (hookDialog.selectedIndex === 1) root.confirmHookGate()
+          else root.cancelHookGate()
         }
       }
       onActivateRequested: {
         if (root.removePending) {
           if (removeDialog.selectedIndex === 1) root.confirmRemove()
           else root.removePending = false
+          return
+        }
+        if (root.hookGateIndex >= 0) {
+          if (hookDialog.selectedIndex === 1) root.confirmHookGate()
+          else root.cancelHookGate()
         }
       }
 
@@ -614,6 +664,35 @@ Panel {
                         text: vpnBlock.vpn && vpnBlock.vpn.kind === "amneziawg" ? "AWG" : "WG"
                         font.pixelSize: Style.font.caption
                         color: Commons.Color.foreground
+                      }
+                    }
+
+                    // A config that runs its own root commands. The badge is
+                    // the disclosure: toggling this VPN authorizes them too.
+                    Rectangle {
+                      visible: Model.hookCount(vpnBlock.vpn) > 0
+                      width: hooksBadgeText.implicitWidth + Style.space(10)
+                      height: Style.space(11)
+                      radius: Style.space(3)
+                      color: Util.alpha(Commons.Color.urgent, 0.18)
+                      Layout.alignment: Qt.AlignVCenter
+                      Text {
+                        id: hooksBadgeText
+                        anchors.centerIn: parent
+                        text: "root hooks"
+                        font.pixelSize: Style.font.caption
+                        color: Commons.Color.foreground
+                      }
+
+                      MouseArea {
+                        id: hooksBadgeMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                      }
+
+                      PanelToolTip {
+                        visible: hooksBadgeMouse.containsMouse
+                        text: "This config runs these commands as root:\n" + Model.hookList(vpnBlock.vpn)
                       }
                     }
 
@@ -955,6 +1034,27 @@ Panel {
         opened: root.removePending
         onConfirmed: root.confirmRemove()
         onCanceled: root.removePending = false
+      }
+
+      // Shown just before pkexec, only for configs that carry root hook
+      // commands. Pinned to the bottom of the panel so a long command list
+      // stays on screen. Cancel is the resting choice, unlike the remove
+      // dialog: a stray Enter must not be the thing that runs code as root.
+      HookGateDialog {
+        id: hookDialog
+        anchors.fill: parent
+        z: 10
+        message: (root.hookGateVpn ? root.hookGateVpn.name : "")
+          + (root.hookGateOn ? " up" : " down")
+          + " runs these commands as root:\n\n" + root.hookGateText
+        confirmText: "Run as root"
+        opened: root.hookGateIndex >= 0
+        // Cancel is the resting choice, unlike the remove dialog. A stray
+        // Enter must not be the thing that runs code as root, and the
+        // property keeps whatever it had last time, so reset on every open.
+        onOpenedChanged: if (opened) hookDialog.selectedIndex = 0
+        onConfirmed: root.confirmHookGate()
+        onCanceled: root.cancelHookGate()
       }
     }
   }

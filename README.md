@@ -65,6 +65,31 @@ Routes applied by an up VPN disappear with the interface on down/reboot.
 - Routes the plugin applied are recorded in `/run/omarchy-wgpvpn/` (tmpfs)
   so a down removes precisely what an up added.
 
+## What the privileged helper checks
+
+The helper runs as root, so it re-checks the inputs it is given instead of
+trusting the desktop session:
+
+- **The `*-quick` binary** must be a root-owned regular file that is not
+  writable by group or others, and it must be executable. Its directory is
+  not restricted, so an install outside your package manager still works.
+  A binary you own, or one anyone else could rewrite, is refused. Root would
+  otherwise run code that the password prompt did not describe.
+- **Config hook commands.** `wg-quick` and `awg-quick` run the `PreUp`,
+  `PostUp`, `PreDown` and `PostDown` lines of a config as root. The plugin
+  keeps working with those configs and asks first. Toggling a VPN whose
+  config has hooks opens a dialog listing every command that will run as
+  root, and nothing is executed until you confirm. The password prompt on
+  its own does not show them: it only says that a program will run as
+  another user. Confirmed with the button or Enter; Escape or the left
+  button cancels, and Cancel is the resting choice so a stray Enter does
+  not run anything. A VPN with hooks also shows a **root hooks** badge in
+  the panel, and hovering it reads the commands out. After a toggle the
+  status line records the hook commands that ran. Treat a config you did
+  not write as untrusted.
+- **The VPN name** must be a usable interface name. This also keeps the
+  route records under `/run/omarchy-wgpvpn/` inside that directory.
+
 ## License
 
 MIT — see `LICENSE`.
