@@ -62,8 +62,10 @@ Routes applied by an up VPN disappear with the interface on down/reboot.
 
 ## How it works
 
-- Config files are used **in place, never copied or modified**. Your VPN's
-  interface name is the config file name (`sxott.conf` → `sxott`).
+- Config files are used **in place, never modified**. Your VPN's interface
+  name is the config file name (`sxott.conf` → `sxott`). The privileged
+  child runs against a temporary root-only snapshot of the verified bytes
+  in `/run/omarchy-wgpvpn/`, deleted when the child returns.
 - AmneziaWG configs are recognized by their AmneziaWG-specific
   `[Interface]` parameters; everything else is treated as plain WireGuard.
 - The only privileged step is one `pkexec` helper invocation per toggle:
@@ -86,12 +88,14 @@ trusting the desktop session:
   The binary is opened once and the checks run on that open file descriptor;
   the child is executed through the descriptor, so the file that runs is the
   file that was checked, even if the pathname is swapped in between.
-- **The config content.** The panel passes a sha256 of the config it listed
-  and you approved. The helper re-hashes the config before it changes
-  anything and refuses if the bytes changed, so root never runs different
-  commands than the ones the dialog showed. On that refusal the panel also
-  drops the remembered approval, so the next toggle shows the commands
-  again even when the change was only a comment.
+- **The config content.** The hash is mandatory: a toggle without it is
+  refused. The panel passes the sha256 of the config it listed and you
+  approved; the helper reads the config once, through one open descriptor,
+  and refuses if the bytes on disk differ. The child then runs against a
+  root-only snapshot of those exact bytes, so a change between
+  verification and execution, even an in-place rewrite, cannot alter what
+  runs. On a refusal the panel drops the remembered approval, so the next
+  toggle shows the commands again even when the change was only a comment.
 - **Config hook commands.** `wg-quick` and `awg-quick` run the `PreUp`,
   `PostUp`, `PreDown` and `PostDown` lines of a config as root. The plugin
   keeps working with those configs and asks first. Toggling a VPN whose

@@ -214,6 +214,15 @@ Panel {
   // The one path that reaches pkexec. Called directly for hook-free configs
   // and from the hook dialog's confirm.
   function runVpn(vpn, wantOn, quick) {
+    // The helper refuses a toggle without the listed hash. Fail here too,
+    // so a list that lost its hash cannot reach pkexec at all.
+    if (!vpn.configHash) {
+      root.statusHooks = []
+      root.statusLine = "cannot toggle: the panel has no config hash for "
+          + vpn.name + ". Close and reopen the panel."
+      root.statusIsError = true
+      return
+    }
     root.busyName = vpn.name
     root.busyOn = wantOn
     root.statusLine = ""
