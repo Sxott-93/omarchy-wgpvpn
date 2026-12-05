@@ -4,6 +4,9 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+// Qt 6.12 (Omarchy 4.5+) ships its own QtQuick.Color type that shadows the
+// bare Commons singleton; reference the shell palette through the alias.
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -65,6 +68,13 @@ Panel {
   property var netRates: ({})
   // Previous net-stat sample, for the delta.
   property var _prevNet: ({})
+
+  // Vertical-bar geometry (Omarchy 4.5+ bars may sit left/right). The slot
+  // button base (BarIconButton/WidgetButton) already swaps its fixed
+  // dimension on bar.vertical, so the mirrored panel size and the anchored
+  // popout follow the bar orientation without extra layout branches.
+  readonly property bool vertical: root.bar ? root.bar.vertical : false
+  readonly property int barSize: root.bar ? root.bar.barSize : Style.bar.sizeHorizontal
 
   // The bar slot sizes itself from this item's implicit size; the anchored
   // button alone contributes nothing, so take the button's (same as audio).
@@ -410,7 +420,7 @@ Panel {
       KeyIcon {
         width: Style.space(16)
         height: Style.space(16)
-        color: root.anyUp ? Color.accent : (root.bar ? root.bar.foreground : "white")
+        color: root.anyUp ? Commons.Color.accent : (root.bar ? root.bar.foreground : "white")
 
         Behavior on color {
           ColorAnimation { duration: 160 }
@@ -496,7 +506,7 @@ Panel {
             KeyIcon {
               width: Style.space(14)
               height: Style.space(14)
-              color: Color.accent
+              color: Commons.Color.accent
               Layout.alignment: Qt.AlignVCenter
             }
 
@@ -504,7 +514,7 @@ Panel {
               text: "VPN"
               font.pixelSize: Style.font.title
               font.weight: Font.DemiBold
-              color: Color.foreground
+              color: Commons.Color.foreground
               Layout.alignment: Qt.AlignVCenter
             }
 
@@ -556,8 +566,8 @@ Panel {
                   width: Style.space(6)
                   height: Style.space(6)
                   radius: Style.space(3)
-                  color: vpnBlock.busy ? Color.urgent
-                        : (vpnBlock.up ? Color.accent : Util.alpha(Color.foreground, 0.3))
+                  color: vpnBlock.busy ? Commons.Color.urgent
+                        : (vpnBlock.up ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.3))
                   Layout.alignment: Qt.AlignVCenter
 
                   // Busy marker inside the dot: the dot is the only
@@ -569,7 +579,7 @@ Panel {
                     height: Style.space(3)
                     radius: Style.space(1.5)
                     visible: vpnBlock.busy
-                    color: Color.background
+                    color: Commons.Color.background
                     OpacityAnimator {
                       target: busyDot
                       from: 0.2
@@ -591,19 +601,19 @@ Panel {
                       text: vpnBlock.vpn ? vpnBlock.vpn.name : ""
                       font.pixelSize: Style.font.subtitle
                       font.weight: Font.Medium
-                      color: Color.foreground
+                      color: Commons.Color.foreground
                     }
                     Rectangle {
                       visible: vpnBlock.vpn && (vpnBlock.vpn.kind === "amneziawg" || vpnBlock.vpn.kind === "wireguard")
                       width: Style.space(20)
                       height: Style.space(11)
                       radius: Style.space(3)
-                      color: Util.alpha(vpnBlock.vpn && vpnBlock.vpn.kind === "amneziawg" ? Color.accent : Color.foreground, 0.16)
+                      color: Util.alpha(vpnBlock.vpn && vpnBlock.vpn.kind === "amneziawg" ? Commons.Color.accent : Commons.Color.foreground, 0.16)
                       Text {
                         anchors.centerIn: parent
                         text: vpnBlock.vpn && vpnBlock.vpn.kind === "amneziawg" ? "AWG" : "WG"
                         font.pixelSize: Style.font.caption
-                        color: Color.foreground
+                        color: Commons.Color.foreground
                       }
                     }
 
@@ -615,8 +625,8 @@ Panel {
                       width: routeBadgeText.implicitWidth + Style.space(12)
                       radius: Style.space(3)
                       color: vpnBlock.fullTunnel
-                        ? Util.alpha(Color.accent, 0.16)
-                        : Util.alpha(Color.foreground, 0.1)
+                        ? Util.alpha(Commons.Color.accent, 0.16)
+                        : Util.alpha(Commons.Color.foreground, 0.1)
                       Layout.alignment: Qt.AlignVCenter
                       Text {
                         id: routeBadgeText
@@ -625,7 +635,7 @@ Panel {
                         anchors.leftMargin: Style.space(6)
                         text: vpnBlock.fullTunnel ? "full tunnel" : "LAN bypass"
                         font.pixelSize: Style.font.caption
-                        color: vpnBlock.fullTunnel ? Color.accent : Util.alpha(Color.foreground, 0.7)
+                        color: vpnBlock.fullTunnel ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.7)
                       }
                     }
                   }
@@ -634,14 +644,14 @@ Panel {
                     visible: vpnBlock.addr !== ""
                     text: vpnBlock.addr
                     font.pixelSize: Style.font.caption
-                    color: Util.alpha(Color.foreground, 0.55)
+                    color: Util.alpha(Commons.Color.foreground, 0.55)
                   }
 
                   Text {
                     visible: vpnBlock.up && vpnBlock.rateLine !== ""
                     text: vpnBlock.rateLine
                     font.pixelSize: Style.font.caption
-                    color: Util.alpha(Color.foreground, 0.55)
+                    color: Util.alpha(Commons.Color.foreground, 0.55)
                   }
 
                   // No installed binary can drive this VPN: say so on the row.
@@ -651,7 +661,7 @@ Panel {
                       ? "needs amneziawg-tools (awg-quick)"
                       : "needs wireguard-tools or amneziawg-tools"
                     font.pixelSize: Style.font.caption
-                    color: Util.alpha(Color.urgent, 0.9)
+                    color: Util.alpha(Commons.Color.urgent, 0.9)
                   }
                 }
 
@@ -668,16 +678,16 @@ Panel {
                   height: Style.space(16)
                   radius: Style.space(8)
                   color: vpnBlock.busy
-                    ? Util.alpha(Color.urgent, 0.3)
+                    ? Util.alpha(Commons.Color.urgent, 0.3)
                     : (vpnBlock.busyOn || (!vpnBlock.busy && vpnBlock.up))
-                      ? Util.alpha(Color.accent, 0.9)
-                      : Util.alpha(Color.foreground, 0.1)
+                      ? Util.alpha(Commons.Color.accent, 0.9)
+                      : Util.alpha(Commons.Color.foreground, 0.1)
                   border.width: 1
                   border.color: vpnBlock.busy
-                    ? Util.alpha(Color.urgent, 0.7)
+                    ? Util.alpha(Commons.Color.urgent, 0.7)
                     : (vpnBlock.busyOn || (!vpnBlock.busy && vpnBlock.up))
-                      ? Color.accent
-                      : Util.alpha(Color.foreground, 0.3)
+                      ? Commons.Color.accent
+                      : Util.alpha(Commons.Color.foreground, 0.3)
                   Layout.alignment: Qt.AlignVCenter
 
                   Rectangle {
@@ -688,8 +698,8 @@ Panel {
                     x: stateSwitch.width - width - Style.space(3)
                     anchors.verticalCenter: parent.verticalCenter
                     color: (vpnBlock.busyOn || (!vpnBlock.busy && vpnBlock.up))
-                      ? Color.background
-                      : Util.alpha(Color.foreground, 0.55)
+                      ? Commons.Color.background
+                      : Util.alpha(Commons.Color.foreground, 0.55)
                     Behavior on x {
                       NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
                     }
@@ -713,7 +723,7 @@ Panel {
                 Text {
                   text: vpnBlock.expanded ? "▾" : "▸"
                   font.pixelSize: Style.font.heading
-                  color: Util.alpha(Color.foreground, 0.85)
+                  color: Util.alpha(Commons.Color.foreground, 0.85)
                   Layout.alignment: Qt.AlignVCenter
 
                   MouseArea {
@@ -750,7 +760,7 @@ Panel {
                 Text {
                   text: vpnBlock.vpn ? vpnBlock.vpn.path : ""
                   font.pixelSize: Style.font.caption
-                  color: Util.alpha(Color.foreground, 0.45)
+                  color: Util.alpha(Commons.Color.foreground, 0.45)
                   elide: Text.ElideMiddle
                   width: parent.width
                 }
@@ -769,7 +779,7 @@ Panel {
                     Text {
                       text: route ? route.cidr : ""
                       font.pixelSize: Style.font.bodySmall
-                      color: Color.foreground
+                      color: Commons.Color.foreground
                     }
 
                     Rectangle {
@@ -777,12 +787,12 @@ Panel {
                       width: Style.space(26)
                       height: Style.space(11)
                       radius: Style.space(3)
-                      color: Util.alpha(Color.urgent, 0.18)
+                      color: Util.alpha(Commons.Color.urgent, 0.18)
                       Text {
                         anchors.centerIn: parent
                         text: "bypass"
                         font.pixelSize: Style.font.caption
-                        color: Color.foreground
+                        color: Commons.Color.foreground
                       }
                     }
 
@@ -816,7 +826,7 @@ Panel {
                     Text {
                       text: "bypass"
                       font.pixelSize: Style.font.bodySmall
-                      color: Util.alpha(Color.foreground, 0.7)
+                      color: Util.alpha(Commons.Color.foreground, 0.7)
                     }
                     ToggleSwitch {
                       checked: root.routeBypass
@@ -859,7 +869,7 @@ Panel {
                 ? "No VPNs configured. Nothing found on disk."
                 : "No VPNs configured yet. The scan looks in ~/.config/amnezia, ~/.config/wireguard, /etc/amnezia and /etc/wireguard."
               font.pixelSize: Style.font.bodySmall
-              color: Util.alpha(Color.foreground, 0.6)
+              color: Util.alpha(Commons.Color.foreground, 0.6)
               wrapMode: Text.WordWrap
               width: parent.width
             }
@@ -893,7 +903,7 @@ Panel {
                 Text {
                   text: item ? item.name : ""
                   font.pixelSize: Style.font.bodySmall
-                  color: Color.foreground
+                  color: Commons.Color.foreground
                   Layout.fillWidth: true
                   elide: Text.ElideMiddle
                 }
@@ -902,14 +912,14 @@ Panel {
                   visible: item && !item.configured
                   text: item && item.kind === "amneziawg" ? "AWG" : "WG"
                   font.pixelSize: Style.font.caption
-                  color: Util.alpha(Color.foreground, 0.5)
+                  color: Util.alpha(Commons.Color.foreground, 0.5)
                 }
 
                 Text {
                   visible: item && item.configured
                   text: "configured"
                   font.pixelSize: Style.font.caption
-                  color: Util.alpha(Color.foreground, 0.4)
+                  color: Util.alpha(Commons.Color.foreground, 0.4)
                 }
 
                 PanelActionButton {
@@ -928,7 +938,7 @@ Panel {
             visible: root.statusLine !== ""
             text: root.statusLine
             font.pixelSize: Style.font.caption
-            color: root.statusIsError ? Color.urgent : Color.accent
+            color: root.statusIsError ? Commons.Color.urgent : Commons.Color.accent
             wrapMode: Text.WordWrap
             width: parent.width
           }
