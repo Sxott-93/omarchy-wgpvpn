@@ -49,6 +49,7 @@ Panel {
   property bool routeBypass: false
   property int removeTarget: -1
   property bool removePending: false
+  property var pendingStore: []
   // Hook gate: index of the VPN whose root hook commands are awaiting an
   // explicit yes, and the direction that toggle would take it.
   property int hookGateIndex: -1
@@ -114,6 +115,11 @@ Panel {
     if (netProc.running) { netProc.expectedStop = true; netProc.running = false }
     root.statusLine = ""
     root.statusIsError = false
+    // A queued store op and a pending remove confirmation must not
+    // survive the close: a reopen would otherwise act on stale state.
+    root.pendingStore = []
+    root.removeTarget = -1
+    root.removePending = false
     // A toggle killed by this close must not leave the single-flight guard
     // set, or every toggle is refused after the next open.
     root.busyName = ""
@@ -131,12 +137,18 @@ Panel {
 
   function refreshStore(args, op) {
     if (storeProc.running) {
-      storeProc.expectedStop = true
-      storeProc.running = false
-      Qt.callLater(function() { root.runStore(args, op) })
+      // Queue instead of kill-and-restart: a killed run's output could
+      // otherwise parse under the new op, and the queue drops nothing.
+      root.pendingStore.push([args, op])
       return
     }
     root.runStore(args, op)
+  }
+
+  function drainStore() {
+    if (root.pendingStore.length === 0) return
+    var req = root.pendingStore.shift()
+    root.runStore(req[0], req[1])
   }
 
   function scanConfigs() {
@@ -161,6 +173,13 @@ Panel {
     var vpn = Array.isArray(root.vpns) ? root.vpns[root.removeTarget] : null
     root.removeTarget = -1
     if (!vpn) return
+    if (Model.isVpnUp(root.linkStatus, vpn.name)) {
+      // Removing an up VPN orphans its interface: nothing in the list can
+      // toggle it off afterwards.
+      root.statusIsError = true
+      root.statusLine = vpn.name + " is up. Bring it down before removing."
+      return
+    }
     root.refreshStore(["remove", vpn.name], "remove")
   }
 
@@ -218,8 +237,8 @@ Panel {
     // so a list that lost its hash cannot reach pkexec at all.
     if (!vpn.configHash) {
       root.statusHooks = []
-      root.statusLine = "cannot toggle: the panel has no config hash for "
-          + vpn.name + ". Close and reopen the panel."
+      root.statusLine = "cannot toggle: the config for " + vpn.name
+          + " is unreadable or empty. Fix the config file, then refresh."
       root.statusIsError = true
       return
     }
@@ -254,9 +273,10 @@ Panel {
     // not to keep trusting them, so a stale one must not linger and repeat
     // the "config changed" note on every later toggle.
     if (remember)
-      root.runStore(["approve-hooks", vpn.name], "approve-hooks")
+      root.refreshStore(["approve-hooks", vpn.name,
+                         vpn.configHash || ""], "approve-hooks")
     else if (Model.staleApproval(vpn))
-      root.runStore(["clear-approval", vpn.name], "clear-approval")
+      root.refreshStore(["clear-approval", vpn.name], "clear-approval")
     root.runVpn(vpn, wantOn, Model.quickFor(vpn, root.tools))
   }
 
@@ -337,6 +357,7 @@ Panel {
       if (error !== "") {
         root.statusIsError = true
         root.statusLine = error
+        root.drainStore()
         return
       }
       if (op === "list") {
@@ -345,7 +366,7 @@ Panel {
         root.pollLinks()
         // First run, nothing configured: look for configs on disk.
         if (root.vpns.length === 0 && !root.everScanned)
-          root.runStore(["scan"], "scan")
+          root.refreshStore(["scan"], "scan")
       } else if (op === "scan") {
         root.found = parsed && Array.isArray(parsed.found) ? parsed.found : []
         root.tools = parsed && parsed.tools ? parsed.tools : ({})
@@ -359,9 +380,10 @@ Panel {
           root._pendingRouteField = null
         }
         if (op === "add" || op === "remove")
-          root.runStore(["scan"], "scan")
+          root.refreshStore(["scan"], "scan")
         root.pollLinks()
       }
+      root.drainStore()
     }
   }
 
@@ -385,12 +407,11 @@ Panel {
           ? lines[0]
           : (vpnProc.wantOn ? vpnProc.name + " is up" : vpnProc.name + " is down")
         root.statusHooks = lines.slice(1)
-        // Baseline for the gate note. Skipped while the store is busy so the
-        // two ops never race for vpns.json; a skipped baseline only means one
-        // extra note opportunity, never a missing refusal.
-        if (vpnProc.ranHash !== "" && !storeProc.running)
-          root.runStore(["record-run", vpnProc.name, vpnProc.ranHash],
-                        "record-run")
+        // Baseline for the gate note. Queued behind any store op so the
+        // two never race for vpns.json.
+        if (vpnProc.ranHash !== "")
+          root.refreshStore(["record-run", vpnProc.name, vpnProc.ranHash],
+                            "record-run")
       } else {
         var detail = Model.shortError(vpnErr.text || vpnOut.text)
         root.statusIsError = true
@@ -400,7 +421,8 @@ Panel {
         if (code === 10) {
           // The config changed after this list was built: drop the remembered
           // approval so the next toggle shows the current commands again.
-          root.runStore(["clear-approval", vpnProc.name], "clear-approval")
+          // Queued like every other store op, so it cannot race a live one.
+          root.refreshStore(["clear-approval", vpnProc.name], "clear-approval")
         } else {
           // Refresh so the next toggle sees the current commands and hash.
           root.refreshStore(["list"], "list")
@@ -994,6 +1016,9 @@ Panel {
                   Item { Layout.fillWidth: true }
                   Button {
                     text: "Remove VPN"
+                    // Not while a toggle runs: link status can go stale and
+                    // remove-while-up orphans the interface.
+                    enabled: root.busyName === ""
                     onClicked: root.requestRemove(vpnBlock.index)
                   }
                 }
@@ -1171,7 +1196,7 @@ Panel {
         id: removeDialog
         anchors.fill: parent
         z: 10
-        message: "Remove this VPN from the list? Its routes are not touched while it is down; an interface that is still up stays up until you toggle it off."
+        message: "Remove this VPN from the list? Bring it down first: removal is refused while the interface is up."
         confirmText: "Remove"
         opened: root.removePending
         onConfirmed: root.confirmRemove()

@@ -19,9 +19,11 @@ session hands it instead of trusting it:
     approved. The helper reads the config once, through one open descriptor,
     and refuses with exit code 10 if those bytes hash differently. The child
     then runs against a root-only snapshot of those exact bytes under
-    /run/omarchy-wgpvpn, deleted once the child returns, so nothing between
-    verification and execution, not even an in-place rewrite, changes what
-    root runs.
+    /run/omarchy-wgpvpn as <name>.conf, because *-quick derives the
+    interface name from the file name; the atomic create of that path is
+    also the per-name lock. The snapshot is deleted once the child returns,
+    so nothing between verification and execution, not even an in-place
+    rewrite, changes what root runs.
   * Hook commands in the config (PreUp, PostUp, PreDown, PostDown) are
     reported on stdout, so the panel records which root commands ran.
   * The VPN name must be usable as an interface name and as a file name
@@ -39,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -49,20 +52,55 @@ RUN_DIR = Path("/run/omarchy-wgpvpn")
 QUICK_BASENAMES = {"awg-quick", "wg-quick"}
 # *-quick directives that run a command as root.
 HOOK_KEYS = {"preup", "postup", "predown", "postdown"}
-# Same interface-name rule the unprivileged store applies. Re-checked here
+# The *-quick interface-name rule: at most 15 characters, because the quick
+# tool derives the interface from the config file name. Re-checked here
 # because vpns.json is a plain user file and this process runs as root.
-NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,15}$")
+NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$")
 IP = "/usr/bin/ip"
 
 
+_current_child = None
+
+
+def _on_term(signum, frame):
+    # The panel SIGTERMs the helper when the user closes the panel mid
+    # toggle. First terminate the *-quick child we started, so its cleanup
+    # trap runs, then unwind: SystemExit lets the finally block drop the
+    # verified-bytes snapshot instead of leaving it behind in /run.
+    child = _current_child
+    if child is not None and child.poll() is None:
+        try:
+            child.terminate()
+            child.wait()
+        except OSError:
+            pass
+    raise SystemExit(143)
+
+
+signal.signal(signal.SIGTERM, _on_term)
+
+
 def sh(args, check=True, pass_fds=()):
+    # Popen, not subprocess.run: run()'s bare except on SystemExit SIGKILLs
+    # the child, which would bypass the quick tool's cleanup trap when the
+    # panel closes mid-toggle. The module-level handle lets _on_term stop
+    # the child politely first.
+    global _current_child
     try:
-        proc = subprocess.run(args, capture_output=True, text=True,
-                              pass_fds=pass_fds)
+        _current_child = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, pass_fds=pass_fds)
+        proc = _current_child
+        # run() leaves the decoded output on .stdout/.stderr; Popen does
+        # not, so copy it there for the callers that read it.
+        proc.stdout, proc.stderr = proc.communicate()
     except OSError as exc:
+        _current_child = None
         if check:
             sys.exit(f"cannot run {args[0]}: {exc}")
         return None
+    finally:
+        _current_child = None
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         sys.exit(detail if detail else f"{args[0]} {' '.join(args[1:])} failed")
@@ -204,16 +242,33 @@ def check_quick(raw):
 
 
 def hook_lines(data):
-    """Hook directives in the verified config bytes, as "key = value"."""
+    """Hook directives *-quick would run, as "key = value".
+
+    Mirrors awg-quick parse_options: inline # comments are cut first and
+    only the [Interface] section counts, so the panel never discloses a
+    command the child will not run.
+    """
+    # split("\n"), not splitlines(): bash reads \n only, and splitlines
+    # would drop lines after \v, \f or U+2028 that the child still runs.
     text = data.decode(errors="replace")
     hooks = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
+    in_interface = False
+    for line in text.split("\n"):
+        stripped = line.split("#", 1)[0].strip()
+        if not stripped:
             continue
-        key, value = stripped.split("=", 1)
-        if key.strip().lower() in HOOK_KEYS:
-            hooks.append(f"{key.strip()} = {value.strip()}")
+        key, sep, value = stripped.partition("=")
+        key = key.strip()
+        # awg-quick compares sections under nocasematch; mirror that.
+        if not sep:
+            if key.startswith("["):
+                in_interface = key.lower() == "[interface]"
+            continue
+        if key.startswith("["):
+            in_interface = key.lower() == "[interface]"
+            continue
+        if in_interface and key.lower() in HOOK_KEYS:
+            hooks.append(f"{key} = {value.strip()}")
     return hooks
 
 
@@ -221,12 +276,13 @@ def verified_config(cfg, expected, name):
     """Read the config once; return (data, snapshot_path).
 
     The hash the panel listed and the user approved must match the bytes on
-    disk right now. The snapshot is a root-owned copy of those exact bytes,
-    named so it cannot collide with a route record or another VPN's
-    snapshot; the privileged child reads the snapshot, so nothing between
-    verification and execution, not even an in-place rewrite of the
-    original, changes what runs. Callers delete the snapshot once the
-    child returns.
+    disk right now. The snapshot is a root-owned copy of those exact bytes
+    at RUN_DIR/<name>.conf: *-quick derives the interface name from the
+    file name, so the path is deterministic, and the atomic O_EXCL create
+    doubles as the per-name lock. The privileged child reads the snapshot,
+    so nothing between verification and execution, not even an in-place
+    rewrite of the original, changes what runs. Callers delete the snapshot
+    once the child returns.
     """
     if not expected:
         sys.exit("refusing: no config hash was given. Reopen the panel.")
@@ -246,17 +302,33 @@ def verified_config(cfg, expected, name):
             file=sys.stderr)
         sys.exit(10)
     RUN_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    sfd, snap = tempfile.mkstemp(prefix=name + ".", dir=RUN_DIR)
+    snap = RUN_DIR / (name + ".conf")
     try:
-        os.write(sfd, data)
-    finally:
-        os.close(sfd)
-    return data, snap
+        sfd = os.open(snap, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                      | os.O_CLOEXEC, 0o600)
+    except FileExistsError:
+        sys.exit(
+            f"refusing: {snap} already exists from an interrupted run. "
+            "A reboot clears /run; or remove that file as root and toggle "
+            "again.")
+    # Any failure between here and the caller's finally (write error,
+    # SIGTERM) must not leave a root-owned snapshot: it locks the name
+    # against O_EXCL forever until reboot.
+    try:
+        with os.fdopen(sfd, "wb") as fh:
+            fh.write(data)
+    except BaseException:
+        try:
+            Path(snap).unlink()
+        except OSError:
+            pass
+        raise
+    return data, str(snap)
 
 
-def with_hooks(summary, data):
-    """Append the config's root hook commands, one line per command."""
-    hooks = hook_lines(data)
+def with_hooks(summary, data, ran):
+    """Append the config's root hook commands, only when the child ran."""
+    hooks = hook_lines(data) if ran else []
     if not hooks:
         return summary
     return summary + "\nconfig hooks ran as root:\n" + "\n".join(hooks)
@@ -282,9 +354,20 @@ def do_up(quick, vpns_path, name, expected_hash, quick_fd):
         bypass_dev = devices[0]
 
     cfg_data, snap = verified_config(cfg, expected_hash, name)
+    ran_quick = False
     try:
         if link_state(name) != "up":
-            sh([quick, "up", snap], pass_fds=(quick_fd,))
+            try:
+                sh([quick, "up", snap], pass_fds=(quick_fd,))
+            except SystemExit:
+                # The child started; PRE_UP may have run as root before it
+                # failed. Disclose that before the failure propagates.
+                hooks = hook_lines(cfg_data)
+                if hooks:
+                    print("config hooks may have run as root before the "
+                          "failure:\n" + "\n".join(hooks), file=sys.stderr)
+                raise
+            ran_quick = True
     finally:
         drop_snapshot(snap)
 
@@ -293,7 +376,7 @@ def do_up(quick, vpns_path, name, expected_hash, quick_fd):
         sh([IP, "route", "replace", cidr, "dev", dev], check=False)
     write_record(name, applied)
     extra = f", {len(applied)} route(s)" if applied else ""
-    print(with_hooks(f"{name} is up{extra}", cfg_data))
+    print(with_hooks(f"{name} is up{extra}", cfg_data, ran_quick))
 
 
 def do_down(quick, vpns_path, name, expected_hash, quick_fd):
@@ -303,6 +386,16 @@ def do_down(quick, vpns_path, name, expected_hash, quick_fd):
     if not cfg or not Path(cfg).is_file():
         sys.exit(f"config file missing for {name}: {cfg}")
     cfg_data, snap = verified_config(cfg, expected_hash, name)
+    try:
+        proc = sh([quick, "down", snap], check=False, pass_fds=(quick_fd,))
+    finally:
+        drop_snapshot(snap)
+    # Quick runs first: a failed toggle-down must not delete the routes and
+    # the record that describe the interface that is still up.
+    quick_failed = proc is None or proc.returncode != 0
+    if quick_failed and link_state(name) == "up":
+        detail = (proc.stderr or proc.stdout).strip() if proc is not None else ""
+        sys.exit(detail if detail else "quick down failed")
 
     applied = read_record(name)
     if not applied:
@@ -318,15 +411,10 @@ def do_down(quick, vpns_path, name, expected_hash, quick_fd):
     except OSError:
         pass
 
-    try:
-        proc = sh([quick, "down", snap], check=False, pass_fds=(quick_fd,))
-    finally:
-        drop_snapshot(snap)
-    if proc is not None and proc.returncode != 0 and link_state(name) == "up":
-        detail = (proc.stderr or proc.stdout).strip()
-        sys.exit(detail if detail else "quick down failed")
+    # Report hooks whenever the child ran at all: on a failed down the
+    # PRE_DOWN part of the hooks may still have executed as root.
     removed = f", {len(applied)} route(s) removed" if applied else ""
-    print(with_hooks(f"{name} is down{removed}", cfg_data))
+    print(with_hooks(f"{name} is down{removed}", cfg_data, proc is not None))
 
 
 def drop_snapshot(snap):

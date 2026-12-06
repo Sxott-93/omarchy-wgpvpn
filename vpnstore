@@ -21,10 +21,14 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,15}$")
+# Same rule as vpnhelper and awg-quick: a name the helper would refuse
+# must never enter vpns.json.
+NAME_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$")
 
 # *-quick directives that run a command as root.
 HOOK_KEYS = {"preup", "postup", "predown", "postdown"}
@@ -74,10 +78,37 @@ def load():
 
 
 def save(data):
+    # mkstemp, not a fixed .json.tmp: the CLI and the panel can save at the
+    # same time, and a shared temp name would let one rename clobber or
+    # half-read the other's file.
     VPNS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = VPNS_PATH.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    os.replace(tmp, VPNS_PATH)
+    fd, tmp = tempfile.mkstemp(prefix=VPNS_PATH.name + ".", dir=VPNS_PATH.parent)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, VPNS_PATH)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def link_up(name):
+    """True when the interface exists with the up flag. Best effort: any
+    failure to ask counts as down."""
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/ip", "-j", "link", "show", "dev", name],
+            capture_output=True, text=True)
+        if proc.returncode != 0:
+            return False
+        info = json.loads(proc.stdout)[0]
+    except (OSError, ValueError, IndexError):
+        return False
+    flags = [str(f).lower() for f in info.get("flags", [])]
+    return "up" in flags
 
 
 def detect_kind(path):
@@ -115,40 +146,50 @@ def detect_tools():
     }
 
 
-def config_hooks(path):
-    """Hook directives in a config, as "Key = value" strings.
-
-    *-quick runs these as root when the VPN comes up or down. The panel shows
-    them so a toggle discloses the root commands it authorizes. Display only:
-    never written back to vpns.json.
-    """
+def config_bytes(path):
+    """The config bytes as they are right now, or empty bytes on error."""
     if not path:
-        return []
+        return b""
     try:
-        text = Path(path).read_text(errors="replace")
+        return Path(path).read_bytes()
     except OSError:
-        return []
+        return b""
+
+
+def hooks_from(raw):
+    """Hook directives *-quick would run, as "Key = value" strings.
+
+    Mirrors awg-quick parse_options: inline # comments are cut first and
+    only the [Interface] section counts, so the gate never shows a command
+    the child will not run. Display only: never written back to vpns.json.
+    """
+    # split("\n"), not splitlines(): the child runs the whole line after
+    # any \v, \f or U+2028 that splitlines would treat as a break.
     hooks = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
+    in_interface = False
+    for line in raw.decode(errors="replace").split("\n"):
+        stripped = line.split("#", 1)[0].strip()
+        if not stripped:
             continue
-        key, value = stripped.split("=", 1)
-        if key.strip().lower() in HOOK_KEYS:
-            hooks.append(f"{key.strip()} = {value.strip()}")
+        key, sep, value = stripped.partition("=")
+        key = key.strip()
+        # awg-quick compares sections under nocasematch; mirror that.
+        if not sep:
+            if key.startswith("["):
+                in_interface = key.lower() == "[interface]"
+            continue
+        if key.startswith("["):
+            in_interface = key.lower() == "[interface]"
+            continue
+        if in_interface and key.lower() in HOOK_KEYS:
+            hooks.append(f"{key} = {value.strip()}")
     return hooks
 
 
-def config_hash(path):
+def hash_of(raw):
     """sha256 of the config bytes, so the privileged helper can prove the
     file did not change between the panel listing it and the toggle."""
-    if not path:
-        return ""
-    try:
-        with open(path, "rb") as fh:
-            return hashlib.sha256(fh.read()).hexdigest()
-    except OSError:
-        return ""
+    return hashlib.sha256(raw).hexdigest() if raw else ""
 
 
 def with_tools(data):
@@ -157,8 +198,12 @@ def with_tools(data):
     vpns = []
     for vpn in data["vpns"]:
         entry = dict(vpn)
-        entry["hooks"] = config_hooks(vpn.get("path", ""))
-        entry["configHash"] = config_hash(vpn.get("path", ""))
+        # One read feeds both the disclosed hooks and the bound hash, so a
+        # racing writer cannot make the gate show one byte set and approve
+        # another.
+        raw = config_bytes(vpn.get("path", ""))
+        entry["hooks"] = hooks_from(raw)
+        entry["configHash"] = hash_of(raw)
         vpns.append(entry)
     out["vpns"] = vpns
     out["tools"] = detect_tools()
@@ -239,6 +284,8 @@ def main():
         name = args[1]
         if vpn_by_name(data, name) is None:
             fail(f"no VPN named {name}")
+        if link_up(name):
+            fail(f"{name} is up; bring it down before removing")
         data["vpns"] = [v for v in data["vpns"] if v.get("name") != name]
         save(data)
         emit(with_tools(data))
@@ -276,13 +323,20 @@ def main():
         emit(with_tools(data))
         return
 
-    if cmd == "approve-hooks" and len(args) == 2:
+    if cmd == "approve-hooks" and len(args) == 3:
         name = args[1]
+        shown_hash = args[2]
         vpn = vpn_by_name(data, name)
         if vpn is None:
             fail(f"no VPN named {name}")
-        vpn["hookApproval"] = config_hooks(vpn.get("path", ""))
-        vpn["hookApprovalHash"] = config_hash(vpn.get("path", ""))
+        raw = config_bytes(vpn.get("path", ""))
+        # The panel passes the hash it displayed. A mismatch means the
+        # config changed after the disclosure: approve nothing, so the gate
+        # runs again on the new bytes instead of approving unseen hooks.
+        if hash_of(raw) != shown_hash:
+            fail("config changed after disclosure; reopen the panel")
+        vpn["hookApproval"] = hooks_from(raw)
+        vpn["hookApprovalHash"] = hash_of(raw)
         save(data)
         emit(with_tools(data))
         return

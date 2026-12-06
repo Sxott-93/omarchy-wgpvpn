@@ -65,7 +65,10 @@ Routes applied by an up VPN disappear with the interface on down/reboot.
 - Config files are used **in place, never modified**. Your VPN's interface
   name is the config file name (`sxott.conf` → `sxott`). The privileged
   child runs against a temporary root-only snapshot of the verified bytes
-  in `/run/omarchy-wgpvpn/`, deleted when the child returns.
+  in `/run/omarchy-wgpvpn/`, named `<name>.conf` because the quick tool
+  derives the interface name from the file name. Its create is atomic per
+  name, so a second concurrent toggle is refused. The snapshot is deleted
+  when the child returns.
 - AmneziaWG configs are recognized by their AmneziaWG-specific
   `[Interface]` parameters; everything else is treated as plain WireGuard.
 - The only privileged step is one `pkexec` helper invocation per toggle:
@@ -73,7 +76,12 @@ Routes applied by an up VPN disappear with the interface on down/reboot.
   removes exactly the routes you added. No daemons, no services, nothing
   installed.
 - Routes the plugin applied are recorded in `/run/omarchy-wgpvpn/` (tmpfs)
-  so a down removes precisely what an up added.
+  so a down removes precisely what an up added. A down runs the quick tool
+  first: if the quick tool fails while the interface is still up, your
+  routes and record stay in place.
+- Removing a VPN that is up is refused, in the panel and in the command
+  line. Bring it down first, so an interface is never orphaned from the
+  list.
 
 ## What the privileged helper checks
 
@@ -105,8 +113,12 @@ trusting the desktop session:
   another user. Confirmed with the button or Enter; Escape or the left
   button cancels, and Cancel is the resting choice so a stray Enter does
   not run anything. A VPN with hooks also shows a **root hooks** badge in
-  the panel, and hovering it reads the commands out. After a toggle the
-  status line records the hook commands that ran, one per line. The
+  the panel, and hovering it reads the commands out. The dialog lists only
+  the `[Interface]` directives the quick tool actually runs, inline
+  comments stripped, and the shown list and the approved hash come from one
+  read of the file. After a toggle the status line records the hook
+  commands that ran, one per line. It reports them whenever the child
+  started, so a failed down that already ran PreDown is recorded too. The
   dialog also offers a remember box: approving stores the exact command
   list for this profile and skips the dialog on later toggles. Any edit
   to the config's hooks makes the stored list differ and brings the
@@ -115,8 +127,17 @@ trusting the desktop session:
   is disclosed the next time the dialog opens. Confirming without the
   remember box drops a stored approval. Treat a config you did not write
   as untrusted.
-- **The VPN name** must be a usable interface name. This also keeps the
-  route records under `/run/omarchy-wgpvpn/` inside that directory.
+- **The VPN name** must be a usable interface name: at most 15 characters,
+  the quick tool's limit. This also keeps the route records under
+  `/run/omarchy-wgpvpn/` inside that directory.
+
+## Tests
+
+`python3 helper-test.py` runs the helper and store tests. No root and no
+network: the `ip` and quick tools are stubbed. The tests cover the name
+rules, hook disclosure including lowercase section headers and hook lines
+with embedded breaks, hash enforcement, snapshot cleanup, SIGTERM
+forwarding to the child, and the remove-while-up refusal.
 
 ## License
 
