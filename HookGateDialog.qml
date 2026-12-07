@@ -155,6 +155,15 @@ Item {
             width: parent.width
             height: Math.max(rememberBox.height, rememberLabel.implicitHeight)
 
+            // Keyboard selection highlight; the row is the third stop.
+            Rectangle {
+              anchors.fill: parent
+              anchors.margins: -Style.space(4)
+              radius: Style.space(2)
+              color: Util.alpha(Commons.Color.accent, 0.10)
+              visible: root.selectedIndex === 2
+            }
+
             Row {
               id: rememberRowContent
               width: parent.width
@@ -199,6 +208,7 @@ Item {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
+              onEntered: root.selectedIndex = 2
               onClicked: root.remember = !root.remember
             }
           }

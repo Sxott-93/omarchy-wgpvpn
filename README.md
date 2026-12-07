@@ -73,8 +73,9 @@ Routes applied by an up VPN disappear with the interface on down/reboot.
   `[Interface]` parameters; everything else is treated as plain WireGuard.
 - The only privileged step is one `pkexec` helper invocation per toggle:
   it runs the appropriate `*-quick` up/down for that VPN and applies or
-  removes exactly the routes you added. No daemons, no services, nothing
-  installed.
+  removes your routes by prefix. A pre-existing route that shares your
+  prefix is replaced on up and removed on down. No daemons, no services,
+  nothing installed.
 - Routes the plugin applied are recorded in `/run/omarchy-wgpvpn/` (tmpfs)
   so a down removes precisely what an up added. A down runs the quick tool
   first: if the quick tool fails while the interface is still up, your
@@ -114,9 +115,10 @@ trusting the desktop session:
   button cancels, and Cancel is the resting choice so a stray Enter does
   not run anything. A VPN with hooks also shows a **root hooks** badge in
   the panel, and hovering it reads the commands out. The dialog lists only
-  the `[Interface]` directives the quick tool actually runs, inline
-  comments stripped, and the shown list and the approved hash come from one
-  read of the file. After a toggle the status line records the hook
+  the `[Interface]` hook directives, with the value exactly as written in
+  the file: awg-quick strips inline comments from what it runs and
+  wg-quick does not, so the shown value is a superset of both. The shown
+  list and the approved hash come from one read of the file. After a toggle the status line records the hook
   commands that ran, one per line. It reports them whenever the child
   started, so a failed down that already ran PreDown is recorded too. The
   dialog also offers a remember box: approving stores the exact command

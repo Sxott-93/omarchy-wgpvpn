@@ -5,6 +5,7 @@ No root and no network: the ip and quick tools are stubbed, and every
 temp file lives under a mkdtemp directory. Run: python3 helper-test.py
 """
 import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -97,12 +98,13 @@ check(store.NAME_OK.pattern == vpnh.NAME_OK.pattern,
       "store NAME_OK matches the helper rule")
 
 # 4 hook_lines mirrors awg-quick parse_options
-check(vpnh.hook_lines(CFG.read_bytes()) == ["PostUp = echo hi"],
-      "hook_lines: interface-scoped, comment-stripped, peer hooks excluded")
+check(vpnh.hook_lines(CFG.read_bytes()) == ["PostUp = echo hi # inline"],
+      "hook_lines: interface-scoped, unstripped value, peer hooks excluded")
 
 # 5 with_hooks claims only when the child ran
 no_claim = "hooks" not in vpnh.with_hooks("sxott is up", CFG.read_bytes(), False)
-claim = vpnh.with_hooks("sxott is up", CFG.read_bytes(), True).endswith("PostUp = echo hi")
+claim = vpnh.with_hooks("sxott is up", CFG.read_bytes(), True).endswith(
+    "PostUp = echo hi # inline")
 check(no_claim, "no hook claim when quick skipped")
 check(claim, "hook claim when quick ran")
 
@@ -112,12 +114,18 @@ vpns["vpns"][0]["routes"] = [{"cidr": "10.1.0.0/16", "bypass": False}]
 vpns_path.write_text(json.dumps(vpns))
 vpnh.write_record("sxott", [("10.1.0.0/16", "eth0")])
 rec = vpnh.record_path("sxott")
+down_err = io.StringIO()
 try:
-    vpnh.do_down(str(fail_quick), str(vpns_path), "sxott", HASH, fd)
+    with contextlib.redirect_stderr(down_err):
+        vpnh.do_down(str(fail_quick), str(vpns_path), "sxott", HASH, fd)
     check(False, "do_down exits when quick fails and link up")
 except SystemExit:
     check(True, "do_down exits when quick fails and link up")
     check(rec.exists(), "do_down quick-failure keeps the record")
+    check("PostUp = echo hi" in down_err.getvalue(),
+          "do_down failure discloses hooks that may have run")
+    check("failure: PostUp = echo hi" in down_err.getvalue(),
+          "do_down disclosure is one line (survives status truncation)")
 rec.unlink(missing_ok=True)
 
 # 6b do_down: quick failure with link gone still discloses the hooks that
@@ -287,7 +295,7 @@ check(all(v.get("hookApproval") is None for v in stored_vpns()),
       "refused approve-hooks stores nothing")
 code, out = run_store("approve-hooks", "sxott", HASH)
 check(code == 0
-      and any(v.get("hookApproval") == ["PostUp = echo hi"]
+      and any(v.get("hookApproval") == ["PostUp = echo hi # inline"]
               for v in emitted_vpns(out)),
       "approve-hooks stores the disclosed list on a hash match")
 
@@ -306,6 +314,160 @@ else:
     check(code == 0 and not any(v.get("name") == "sxott" for v in stored_vpns()),
           "store remove succeeds when down")
     store.link_up = orig_link_up
+
+# 15 concurrent up/down: the per-name lock must hold through the route and
+# record updates, not just verification. Pre-fix the snapshot was dropped
+# before those updates, so an overlapping request could delete the first
+# request's routes or record. Event-driven, no sleeps in the assertions.
+evcalls = []
+ev_in_routes = threading.Event()
+ev_b_done = threading.Event()
+
+
+def conc_sh(args, check=True, pass_fds=()):
+    evcalls.append([str(a) for a in args])
+    kind = args[1] if len(args) > 1 else ""
+    if kind == "route" and args[2] == "replace":
+        ev_in_routes.set()
+        ev_b_done.wait(5)
+    return subprocess.CompletedProcess(args, 0, "", "")
+
+
+orig_sh = vpnh.sh
+vpnh.sh = conc_sh
+vpnh.link_state = lambda name: "down"
+vpns["vpns"][0]["routes"] = [{"cidr": "10.9.0.0/16", "bypass": False}]
+vpns_path.write_text(json.dumps(vpns))
+vpnh.write_record("sxott", [("10.9.0.0/16", "sxott")])
+
+
+def up_thread():
+    with contextlib.redirect_stdout(io.StringIO()):
+        vpnh.do_up(str(fail_quick), str(vpns_path), "sxott", HASH, fd)
+
+
+t = threading.Thread(target=up_thread)
+t.start()
+check(ev_in_routes.wait(5), "up reaches the route loop")
+b_refused = False
+try:
+    with contextlib.redirect_stderr(io.StringIO()):
+        vpnh.do_down(str(fail_quick), str(vpns_path), "sxott", HASH, fd)
+except SystemExit:
+    b_refused = True
+finally:
+    ev_b_done.set()
+t.join(10)
+
+check(b_refused, "concurrent down refused while the lock is held")
+check(not any(c[1] == "route" and c[2] == "del" for c in evcalls),
+      "no route del runs during the concurrent window")
+check(vpnh.record_path("sxott").exists()
+      and "10.9.0.0/16" in vpnh.record_path("sxott").read_text(),
+      "the completed up keeps its record")
+check(not (vpnh.RUN_DIR / "sxott.conf").exists(),
+      "the lock is released after the operation")
+vpnh.sh = orig_sh
+
+# 16 bare hook keys are disclosed by both mirrors: awg-quick evals them
+BARE = tmp / "bare.conf"
+BARE.write_bytes(b"[Interface]\nPrivateKey = k\nPostUp\n")
+check(vpnh.hook_lines(BARE.read_bytes()) == ["PostUp"],
+      "hook_lines discloses a bare hook key")
+check(store.hooks_from(BARE.read_bytes()) == ["PostUp"],
+      "store mirror discloses a bare hook key")
+BAREPEER = tmp / "bare-peer.conf"
+BAREPEER.write_bytes(b"[Peer]\nPostUp\n")
+check(vpnh.hook_lines(BAREPEER.read_bytes()) == [],
+      "bare hook key outside [Interface] is not disclosed")
+
+# 17 a failure at snapshot creation must not leave the name locked:
+# the cleanup covers the O_EXCL create, not just the write.
+LOCKCFG = tmp / "locktest.conf"
+LOCKCFG.write_bytes(b"[Interface]\nPrivateKey = k\n")
+LOCKHASH = hashlib.sha256(LOCKCFG.read_bytes()).hexdigest()
+real_open = os.open
+
+
+def poison_open(path, flags, *a, **kw):
+    if str(path).endswith("sxott.conf"):
+        created_fd = real_open(path, flags, *a, **kw)
+        os.close(created_fd)
+        raise SystemExit(143)
+    return real_open(path, flags, *a, **kw)
+
+
+os.open = poison_open
+try:
+    vpnh.verified_config(str(LOCKCFG), LOCKHASH, "sxott")
+    check(False, "poisoned snapshot create raises")
+except SystemExit:
+    check(True, "poisoned snapshot create raises")
+finally:
+    os.open = real_open
+check(not (vpnh.RUN_DIR / "sxott.conf").exists(),
+      "failed snapshot create leaves no locked name")
+
+# 18 corrupt store entries (scalar path, non-dict route) fail cleanly
+# instead of a traceback that leaves the panel with an empty list.
+BAD = tmp / "bad-vpns.json"
+BAD.write_text(json.dumps({"vpns": [
+    {"name": "sxott", "path": 5,
+     "routes": ["junk", {"cidr": "10.2.0.0/16", "bypass": False}]}]}))
+old_store_path = store.VPNS_PATH
+store.VPNS_PATH = BAD
+try:
+    code, out = run_store("add-route", "sxott", "10.3.0.0/16")
+    check(code == 0 and "10.3.0.0/16" in out,
+          "corrupt store entry handled without traceback")
+except Exception as exc:  # pre-fix: AttributeError / TypeError escape
+    check(False, f"corrupt store entry handled without traceback ({exc!r})")
+finally:
+    store.VPNS_PATH = old_store_path
+
+# 19 hook values are disclosed unstripped: current wg-quick evals inline
+# # without cutting, so the gate must show the whole value (awg-quick
+# cuts; the unstripped value is the superset of both).
+raw19 = b"[Interface]\nPostUp = echo a#; touch pwned\nPrivateKey = x\n"
+hooks19 = vpnh.hook_lines(raw19)
+check("PostUp = echo a#; touch pwned" in hooks19,
+      "hook value disclosed unstripped")
+check(store.hooks_from(raw19) == hooks19, "store mirror matches helper")
+
+# 20 a held store lock blocks a second writer instead of racing it
+# (pre-fix: no lock file, the second writer finishes immediately).
+state20 = tmp / "state20"
+lock20 = state20 / "omarchy-wgpvpn" / "vpns.json.lock"
+lock20.parent.mkdir(parents=True)
+fd20 = os.open(str(lock20), os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd20, fcntl.LOCK_EX)
+try:
+    proc20 = subprocess.Popen(
+        [sys.executable, str(REPO / "vpnstore"), "list"],
+        env={**os.environ, "XDG_DATA_HOME": str(state20)},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.6)
+    blocked20 = proc20.poll() is None
+    fcntl.flock(fd20, fcntl.LOCK_UN)
+    code20 = proc20.wait(timeout=10)
+    check(blocked20 and code20 == 0,
+          "second store writer waits on the lock (pre-fix races)")
+finally:
+    fcntl.flock(fd20, fcntl.LOCK_UN)
+    os.close(fd20)
+
+# 21 first run on a fresh data dir works: the lock creates its parent.
+fresh21 = tmp / "fresh21"
+old21 = store.VPNS_PATH
+store.VPNS_PATH = fresh21 / "omarchy-wgpvpn" / "vpns.json"
+try:
+    code21, out21 = run_store("list")
+    check(code21 == 0 and '"vpns"' in out21,
+          "first run creates the data dir")
+except Exception as exc:
+    check(False, f"first run creates the data dir ({exc!r})")
+finally:
+    store.VPNS_PATH = old21
 
 print(f"\n{len(fails)} failure(s)")
 sys.exit(1 if fails else 0)

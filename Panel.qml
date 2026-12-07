@@ -410,6 +410,14 @@ Panel {
         root.drainStore()
         return
       }
+      if (parsed === null && code !== 0) {
+        // A crash, not a JSON error: say so instead of rendering an empty
+        // result the user reads as "nothing configured".
+        root.statusIsError = true
+        root.statusLine = "vpnstore failed with exit " + code
+        root.drainStore()
+        return
+      }
       if (op === "list") {
         root.vpns = parsed && Array.isArray(parsed.vpns) ? parsed.vpns : []
         root.tools = parsed && parsed.tools ? parsed.tools : ({})
@@ -628,7 +636,8 @@ Panel {
           return
         }
         if (root.hookGateConsent !== null) {
-          hookDialog.selectedIndex = hookDialog.selectedIndex === 0 ? 1 : 0
+          // Three stops: cancel, confirm, remember.
+          hookDialog.selectedIndex = (hookDialog.selectedIndex + 1) % 3
           return
         }
         root.switchPanel(direction)
@@ -641,6 +650,8 @@ Panel {
         }
         if (root.hookGateConsent !== null) {
           if (hookDialog.selectedIndex === 1) root.confirmHookGate()
+          else if (hookDialog.selectedIndex === 2)
+            hookDialog.remember = !hookDialog.remember
           else root.cancelHookGate()
         }
       }
@@ -652,6 +663,8 @@ Panel {
         }
         if (root.hookGateConsent !== null) {
           if (hookDialog.selectedIndex === 1) root.confirmHookGate()
+          else if (hookDialog.selectedIndex === 2)
+            hookDialog.remember = !hookDialog.remember
           else root.cancelHookGate()
         }
       }

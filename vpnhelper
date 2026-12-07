@@ -45,7 +45,6 @@ import signal
 import stat
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 RUN_DIR = Path("/run/omarchy-wgpvpn")
@@ -244,9 +243,10 @@ def check_quick(raw):
 def hook_lines(data):
     """Hook directives *-quick would run, as "key = value".
 
-    Mirrors awg-quick parse_options: inline # comments are cut first and
-    only the [Interface] section counts, so the panel never discloses a
-    command the child will not run.
+    Only the [Interface] section counts. Hook values are disclosed
+    unstripped: current upstream wg-quick evals them without cutting
+    inline comments, awg-quick cuts them, so the unstripped value is the
+    superset of what either child runs.
     """
     # split("\n"), not splitlines(): bash reads \n only, and splitlines
     # would drop lines after \v, \f or U+2028 that the child still runs.
@@ -257,12 +257,18 @@ def hook_lines(data):
         stripped = line.split("#", 1)[0].strip()
         if not stripped:
             continue
-        key, sep, value = stripped.partition("=")
+        key, sep, _ = stripped.partition("=")
         key = key.strip()
+        # Unstripped value for disclosure (see docstring); section and
+        # key detection keep using the comment-cut line.
+        value = line.partition("=")[2].strip()
         # awg-quick compares sections under nocasematch; mirror that.
         if not sep:
             if key.startswith("["):
                 in_interface = key.lower() == "[interface]"
+            elif in_interface and key.lower() in HOOK_KEYS:
+                # awg-quick evals a bare hook key as the command; disclose it.
+                hooks.append(key)
             continue
         if key.startswith("["):
             in_interface = key.lower() == "[interface]"
@@ -282,7 +288,9 @@ def verified_config(cfg, expected, name):
     doubles as the per-name lock. The privileged child reads the snapshot,
     so nothing between verification and execution, not even an in-place
     rewrite of the original, changes what runs. Callers delete the snapshot
-    once the child returns.
+    only once the operation's route and record updates are done, so the
+    lock serializes overlapping up/down requests through the mutation
+    section, not just through verification.
     """
     if not expected:
         sys.exit("refusing: no config hash was given. Reopen the panel.")
@@ -303,20 +311,23 @@ def verified_config(cfg, expected, name):
         sys.exit(10)
     RUN_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     snap = RUN_DIR / (name + ".conf")
+    # Any failure from the O_EXCL create to the caller's finally (write
+    # error, SIGTERM landing mid-create) must not leave a root-owned
+    # snapshot: it locks the name against O_EXCL forever until reboot.
+    # FileExistsError is handled apart, so the unlink below never removes
+    # a snapshot this call did not create.
     try:
         sfd = os.open(snap, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                       | os.O_CLOEXEC, 0o600)
-    except FileExistsError:
-        sys.exit(
-            f"refusing: {snap} already exists from an interrupted run. "
-            "A reboot clears /run; or remove that file as root and toggle "
-            "again.")
-    # Any failure between here and the caller's finally (write error,
-    # SIGTERM) must not leave a root-owned snapshot: it locks the name
-    # against O_EXCL forever until reboot.
-    try:
         with os.fdopen(sfd, "wb") as fh:
             fh.write(data)
+    except FileExistsError:
+        sys.exit(
+            f"refusing: {snap} already exists. Either another toggle for "
+            "this VPN is running right now, or a previous run was "
+            "interrupted and left it behind. Wait for a running toggle to "
+            "finish; for a stale snapshot, a reboot clears /run, or remove "
+            "the file as root and toggle again.")
     except BaseException:
         try:
             Path(snap).unlink()
@@ -364,17 +375,22 @@ def do_up(quick, vpns_path, name, expected_hash, quick_fd):
                 # failed. Disclose that before the failure propagates.
                 hooks = hook_lines(cfg_data)
                 if hooks:
+                    # One line: the panel's status line keeps only the last
+                    # two lines of stderr, so a multi-line disclosure would
+                    # drop every hook but the last.
                     print("config hooks may have run as root before the "
-                          "failure:\n" + "\n".join(hooks), file=sys.stderr)
+                          "failure: " + "; ".join(hooks), file=sys.stderr)
                 raise
             ran_quick = True
+        # The route and record updates run under the same per-name lock:
+        # releasing it first lets an overlapping request delete this
+        # request's routes or record.
+        applied = applied_routes(vpn, bypass_dev)
+        for cidr, dev in applied:
+            sh([IP, "route", "replace", cidr, "dev", dev], check=False)
+        write_record(name, applied)
     finally:
         drop_snapshot(snap)
-
-    applied = applied_routes(vpn, bypass_dev)
-    for cidr, dev in applied:
-        sh([IP, "route", "replace", cidr, "dev", dev], check=False)
-    write_record(name, applied)
     extra = f", {len(applied)} route(s)" if applied else ""
     print(with_hooks(f"{name} is up{extra}", cfg_data, ran_quick))
 
@@ -387,29 +403,36 @@ def do_down(quick, vpns_path, name, expected_hash, quick_fd):
         sys.exit(f"config file missing for {name}: {cfg}")
     cfg_data, snap = verified_config(cfg, expected_hash, name)
     try:
+        # Quick runs first: a failed toggle-down must not delete the routes and
+        # the record that describe the interface that is still up.
         proc = sh([quick, "down", snap], check=False, pass_fds=(quick_fd,))
+        quick_failed = proc is None or proc.returncode != 0
+        if quick_failed and link_state(name) == "up":
+            detail = (proc.stderr or proc.stdout).strip() if proc is not None else ""
+            # Same disclosure as do_up: PRE_DOWN hooks may have run as root
+            # before the failure; say so before exiting.
+            hooks = hook_lines(cfg_data)
+            if hooks:
+                # One line, for the same truncation reason as do_up.
+                print("config hooks may have run as root before the "
+                      "failure: " + "; ".join(hooks), file=sys.stderr)
+            sys.exit(detail if detail else "quick down failed")
+
+        applied = read_record(name)
+        if not applied:
+            # No record (helper never ran up, or rebooted): recompute so a
+            # manually upped VPN still gets its plugin routes cleaned up.
+            devices = default_devices(all_vpn_names(data))
+            applied = applied_routes(vpn, devices[0] if devices else "")
+
+        for cidr, dev in applied:
+            sh([IP, "route", "del", cidr, "dev", dev], check=False)
+        try:
+            record_path(name).unlink()
+        except OSError:
+            pass
     finally:
         drop_snapshot(snap)
-    # Quick runs first: a failed toggle-down must not delete the routes and
-    # the record that describe the interface that is still up.
-    quick_failed = proc is None or proc.returncode != 0
-    if quick_failed and link_state(name) == "up":
-        detail = (proc.stderr or proc.stdout).strip() if proc is not None else ""
-        sys.exit(detail if detail else "quick down failed")
-
-    applied = read_record(name)
-    if not applied:
-        # No record (helper never ran up, or rebooted): recompute so a
-        # manually upped VPN still gets its plugin routes cleaned up.
-        devices = default_devices(all_vpn_names(data))
-        applied = applied_routes(vpn, devices[0] if devices else "")
-
-    for cidr, dev in applied:
-        sh([IP, "route", "del", cidr, "dev", dev], check=False)
-    try:
-        record_path(name).unlink()
-    except OSError:
-        pass
 
     # Report hooks whenever the child ran at all: on a failed down the
     # PRE_DOWN part of the hooks may still have executed as root.
