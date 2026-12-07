@@ -204,13 +204,25 @@ check(store.hooks_from(tricky.read_bytes()) == ["PostUp = echo a\x0becho b"],
 
 # 12 SIGTERM terminates the running child politely, then unwinds
 marker = tmp / "term-marker"
+ready = tmp / "term-ready"
 child_stub = tmp / "trap-quick"
+# Races this stub must not have: a TERM before the trap is installed kills
+# the shell by default; a trapped signal is deferred until a foreground
+# command finishes; and a background job that inherits the stdout/stderr
+# pipes keeps communicate() blocked after the shell exits. So: install the
+# trap, announce readiness, then block in `wait` with the sleep's pipes
+# closed.
 child_stub.write_text(
-    f'#!/bin/sh\ntrap \'echo got > {marker}; exit 0\' TERM\nsleep 5\n')
+    f'#!/bin/sh\ntrap \'echo got > {marker}; exit 0\' TERM\n'
+    f'echo ready > {ready}\nsleep 30 >/dev/null 2>&1 &\nwait\n')
 child_stub.chmod(0o755)
 vpnh._current_child = None
 runner = threading.Thread(target=vpnh.sh, args=([str(child_stub)],), daemon=True)
 runner.start()
+deadline = time.time() + 5
+while not ready.exists() and time.time() < deadline:
+    time.sleep(0.02)
+check(ready.exists(), "child stub installed its trap")
 deadline = time.time() + 5
 while getattr(vpnh, "_current_child", None) is None and time.time() < deadline:
     time.sleep(0.02)

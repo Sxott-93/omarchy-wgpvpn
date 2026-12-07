@@ -117,6 +117,24 @@ function staleApproval(vpn) {
   return !!(vpn && Array.isArray(vpn.hookApproval) && !hooksApproved(vpn))
 }
 
+// True when the hook gate's captured consent snapshot still matches the
+// current vpn record: same name, same config hash, same hook list element
+// for element. The confirm path re-resolves the target by name (the list
+// can be replaced while the dialog is open) and runs only on an exact
+// match; any drift cancels the gate. Missing input or any difference is
+// false.
+function consentMatches(captured, current) {
+  if (!captured || !current) return false
+  if (typeof captured !== "object" || typeof current !== "object") return false
+  if (captured.name !== current.name) return false
+  if ((captured.configHash || "") !== (current.configHash || "")) return false
+  if (!Array.isArray(captured.hooks) || !Array.isArray(current.hooks)) return false
+  if (captured.hooks.length !== current.hooks.length) return false
+  for (var i = 0; i < captured.hooks.length; i++)
+    if (captured.hooks[i] !== current.hooks[i]) return false
+  return true
+}
+
 // True when the config on disk differs from the bytes the last successful
 // toggle ran, so the gate can disclose a change made while the panel was
 // closed even when no approval is stored.

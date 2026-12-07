@@ -47,16 +47,18 @@ Panel {
   property bool statusIsError: false
   property int expanded: -1
   property bool routeBypass: false
-  property int removeTarget: -1
+  // Value-captured like the hook gate: the name the user reads in the
+  // dialog is the name confirm re-resolves and removes.
+  property string removeName: ""
   property bool removePending: false
   property var pendingStore: []
-  // Hook gate: index of the VPN whose root hook commands are awaiting an
-  // explicit yes, and the direction that toggle would take it.
-  property int hookGateIndex: -1
-  property bool hookGateOn: false
-  property string hookGateNote: ""
-  readonly property var hookGateVpn:
-    root.hookGateIndex >= 0 && Array.isArray(root.vpns) ? root.vpns[root.hookGateIndex] : null
+  // Hook gate: a snapshot of the clicked VPN taken when the gate opens, in
+  // the shape { name, configHash, hooks (copied array), wantOn, note }.
+  // The dialog renders only this snapshot, and confirm re-resolves the
+  // current record by name and checks it against the snapshot, so a store
+  // op completing while the dialog is open cannot swap the target under
+  // the user's yes.
+  property var hookGateConsent: null
   property var _pendingRouteField: null
   // True while a route CIDR field has keyboard focus: the PanelKeyCatcher is
   // blocked so typing (and Enter = add route) reaches the field.
@@ -118,8 +120,12 @@ Panel {
     // A queued store op and a pending remove confirmation must not
     // survive the close: a reopen would otherwise act on stale state.
     root.pendingStore = []
-    root.removeTarget = -1
+    root.removeName = ""
     root.removePending = false
+    // The hook gate is pending confirmation too: dropping it here makes
+    // the dialog's open-transition reset fire on the next open, so a
+    // stale selection or remember can never survive into a reopen.
+    root.hookGateConsent = null
     // A toggle killed by this close must not leave the single-flight guard
     // set, or every toggle is refused after the next open.
     root.busyName = ""
@@ -164,15 +170,28 @@ Panel {
   function requestRemove(index) {
     var vpn = Array.isArray(root.vpns) ? root.vpns[index] : null
     if (!vpn) return
-    root.removeTarget = index
+    root.removeName = vpn.name
     root.removePending = true
   }
 
   function confirmRemove() {
     root.removePending = false
-    var vpn = Array.isArray(root.vpns) ? root.vpns[root.removeTarget] : null
-    root.removeTarget = -1
-    if (!vpn) return
+    var name = root.removeName
+    root.removeName = ""
+    if (!name) return
+    // Re-resolve by the captured name, never by position: the list can
+    // refresh while the dialog is open. A name that vanished removes
+    // nothing rather than whatever now sits at the old index.
+    var vpn = null
+    var list = Array.isArray(root.vpns) ? root.vpns : []
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].name === name) { vpn = list[i]; break }
+    }
+    if (!vpn) {
+      root.statusIsError = true
+      root.statusLine = name + " is no longer in the list; nothing removed."
+      return
+    }
     if (Model.isVpnUp(root.linkStatus, vpn.name)) {
       // Removing an up VPN orphans its interface: nothing in the list can
       // toggle it off afterwards.
@@ -220,11 +239,17 @@ Panel {
     // config asks *-quick to run as root, so this dialog is where they are
     // shown. Configs without hooks go straight through.
     if (Model.hookCount(vpn) > 0 && !Model.hooksApproved(vpn)) {
-      root.hookGateIndex = index
-      root.hookGateOn = wantOn
-      root.hookGateNote = Model.configChangedSinceRun(vpn)
-        ? "The config has changed since your last run; confirm the commands below."
-        : ""
+      // Capture the consent snapshot from the clicked object now. Nothing
+      // downstream may trust root.vpns until confirm re-checks it by name.
+      root.hookGateConsent = {
+        name: vpn.name,
+        configHash: vpn.configHash || "",
+        hooks: (vpn.hooks || []).slice(),
+        wantOn: wantOn,
+        note: Model.configChangedSinceRun(vpn)
+          ? "The config has changed since your last run; confirm the commands below."
+          : ""
+      }
       return
     }
     root.runVpn(vpn, wantOn, quick)
@@ -258,15 +283,30 @@ Panel {
   }
 
   function confirmHookGate() {
-    // The gate is modal today, so this cannot fire; the guard keeps a future
-    // non-modal gate from starting a second run over a live one.
+    // The busyName guard keeps a second confirm from starting a run over a
+    // live one. Modality blocks input, not Process.onFinished: a store op
+    // can complete while the dialog is open and replace root.vpns, so the
+    // target is re-resolved by name and checked against the captured
+    // snapshot instead of trusted by index.
     if (root.busyName !== "") return
-    var index = root.hookGateIndex
-    var wantOn = root.hookGateOn
+    var captured = root.hookGateConsent
+    if (!captured) return
     var remember = hookDialog.remember
-    root.hookGateIndex = -1
-    var vpn = Array.isArray(root.vpns) ? root.vpns[index] : null
-    if (!vpn) return
+    // Close the dialog and drop the snapshot before any work below.
+    root.hookGateConsent = null
+    var list = Array.isArray(root.vpns) ? root.vpns : []
+    var vpn = null
+    for (var i = 0; i < list.length; i++)
+      if (list[i] && list[i].name === captured.name) { vpn = list[i]; break }
+    // No current record, or the record drifted (name, hash, or hooks): the
+    // user must see the commands again before anything runs.
+    if (!vpn || !Model.consentMatches(captured, vpn)) {
+      root.refreshStore(["list"], "list")
+      root.statusHooks = []
+      root.statusLine = "the config changed while the dialog was open; review the commands again."
+      root.statusIsError = true
+      return
+    }
     // The approval stores the exact command list this gate showed, so editing
     // the config's hooks later brings the gate back. Declining to remember
     // drops a stored approval: the user has now seen these commands and chose
@@ -277,11 +317,21 @@ Panel {
                          vpn.configHash || ""], "approve-hooks")
     else if (Model.staleApproval(vpn))
       root.refreshStore(["clear-approval", vpn.name], "clear-approval")
-    root.runVpn(vpn, wantOn, Model.quickFor(vpn, root.tools))
+    // Tools can disappear while the dialog is open. The helper refuses an
+    // empty quick path after pkexec auth; refuse here first instead.
+    var quick = Model.quickFor(vpn, root.tools)
+    if (quick === "") {
+      root.statusIsError = true
+      root.statusLine = vpn.name + ": " + (vpn.kind === "amneziawg"
+        ? "needs amneziawg-tools (awg-quick) installed"
+        : "needs wireguard-tools or amneziawg-tools installed")
+      return
+    }
+    root.runVpn(vpn, captured.wantOn, quick)
   }
 
   function cancelHookGate() {
-    root.hookGateIndex = -1
+    root.hookGateConsent = null
   }
 
   // ------------------------------------------------------------ links
@@ -569,7 +619,7 @@ Panel {
       // arrows/Tab move between its buttons, Enter activates.
       onCloseRequested: {
         if (root.removePending) { root.removePending = false; return }
-        if (root.hookGateIndex >= 0) { root.cancelHookGate(); return }
+        if (root.hookGateConsent !== null) { root.cancelHookGate(); return }
         root.close()
       }
       onTabRequested: function(direction) {
@@ -577,7 +627,7 @@ Panel {
           removeDialog.selectedIndex = removeDialog.selectedIndex === 0 ? 1 : 0
           return
         }
-        if (root.hookGateIndex >= 0) {
+        if (root.hookGateConsent !== null) {
           hookDialog.selectedIndex = hookDialog.selectedIndex === 0 ? 1 : 0
           return
         }
@@ -589,7 +639,7 @@ Panel {
           else root.removePending = false
           return
         }
-        if (root.hookGateIndex >= 0) {
+        if (root.hookGateConsent !== null) {
           if (hookDialog.selectedIndex === 1) root.confirmHookGate()
           else root.cancelHookGate()
         }
@@ -600,7 +650,7 @@ Panel {
           else root.removePending = false
           return
         }
-        if (root.hookGateIndex >= 0) {
+        if (root.hookGateConsent !== null) {
           if (hookDialog.selectedIndex === 1) root.confirmHookGate()
           else root.cancelHookGate()
         }
@@ -1196,7 +1246,7 @@ Panel {
         id: removeDialog
         anchors.fill: parent
         z: 10
-        message: "Remove this VPN from the list? Bring it down first: removal is refused while the interface is up."
+        message: "Remove " + root.removeName + " from the list? Bring it down first: removal is refused while the interface is up."
         confirmText: "Remove"
         opened: root.removePending
         onConfirmed: root.confirmRemove()
@@ -1211,14 +1261,16 @@ Panel {
         id: hookDialog
         anchors.fill: parent
         z: 10
-        heading: (root.hookGateVpn ? root.hookGateVpn.name : "")
-          + (root.hookGateOn ? " up" : " down")
+        // Rendered only from the captured snapshot, never from root.vpns:
+        // what the user reads here is exactly what confirm re-checks.
+        heading: (root.hookGateConsent ? root.hookGateConsent.name : "")
+          + (root.hookGateConsent && root.hookGateConsent.wantOn ? " up" : " down")
           + " runs these commands as root:"
-        commands: root.hookGateVpn && Array.isArray(root.hookGateVpn.hooks)
-          ? root.hookGateVpn.hooks : []
+        commands: root.hookGateConsent && Array.isArray(root.hookGateConsent.hooks)
+          ? root.hookGateConsent.hooks : []
         confirmText: "Run as root"
-        note: root.hookGateNote
-        opened: root.hookGateIndex >= 0
+        note: root.hookGateConsent ? root.hookGateConsent.note : ""
+        opened: root.hookGateConsent !== null
         // Cancel is the resting choice, unlike the remove dialog. A stray
         // Enter must not be the thing that runs code as root, and both the
         // selection and the remember box keep whatever they had last time,
